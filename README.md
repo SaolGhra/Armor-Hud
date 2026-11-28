@@ -2,6 +2,12 @@
 
 Welcome to the **Armor HUD Mod** repository! Created by [SaolGhra](https://github.com/SaolGhra), this mod enhances Minecraft by providing a clear and intuitive armor HUD.
 
+## Sponsored: RealisticNode
+
+[![RealisticNode: 10% off with code FLOATWEB](.github/sponsor/realisticnode.png)](https://realisticnode.com/floatweb)
+
+Want a server to play on with friends? [RealisticNode](https://realisticnode.com/floatweb) sponsors this mod. Use **[this link](https://realisticnode.com/floatweb)** and the code **FLOATWEB** for 10% off. Going through the link supports the mod at no extra cost to you.
+
 ## Overview
 
 The Armor HUD Mod adds a visual overlay to Minecraft that displays your armor's condition with distinct icons and color-coded durability bars. This makes it easier to keep track of your armor’s health during gameplay.
