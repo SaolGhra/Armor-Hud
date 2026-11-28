@@ -154,8 +154,12 @@ pipeline {
                         'once approved at the Release? prompt. On by default: the routine case is a ' +
                         'push that should build, verify and publish PUBLISH_NODES (default: latest ' +
                         'only) once approved — ASK_TO_RELEASE still gates actually publishing anything.')
+        booleanParam(name: 'PUBLISH_CURSEFORGE', defaultValue: true,
+                description: 'Upload every jar to CurseForge (needs the curseforge-token credential), ' +
+                        'once approved at the Release? prompt. Same defaults and gating as ' +
+                        'PUBLISH_MODRINTH: on, scoped by PUBLISH_NODES, and only after approval.')
         booleanParam(name: 'ASK_TO_RELEASE', defaultValue: true,
-                description: 'When PUBLISH_GITHUB or PUBLISH_MODRINTH is set and every check passes, ' +
+                description: 'When any PUBLISH_* (GitHub, Modrinth, CurseForge) is set and every check passes, ' +
                         'pause and ask for confirmation (and the changelog) before publishing, the ' +
                         'same way this is the only point a human is actually present for a ' +
                         'pollSCM-triggered build, where CHANGELOG is always empty. Untick to publish ' +
@@ -241,7 +245,8 @@ pipeline {
             // builds it via runClient — so a HUD-check-only run (e.g. a batched HUD_NODES run) must
             // not pay for a full chiseledBuild first, which is itself long and agent-risky.
             when { expression { return !params.DIAGNOSE_HUD &&
-                    (params.RUN_JAR_AUDIT || params.PUBLISH_GITHUB || params.PUBLISH_MODRINTH) } }
+                    (params.RUN_JAR_AUDIT || params.PUBLISH_GITHUB || params.PUBLISH_MODRINTH ||
+                     params.PUBLISH_CURSEFORGE) } }
             steps {
                 script {
                     // Computed once here (rather than separately in Release?/Publish to GitHub/
@@ -643,7 +648,8 @@ pipeline {
         stage('Collect jars') {
             // Same gate as Build matrix: without it build/libs is empty and archiveArtifacts fails.
             when { expression { return !params.DIAGNOSE_HUD &&
-                    (params.RUN_JAR_AUDIT || params.PUBLISH_GITHUB || params.PUBLISH_MODRINTH) } }
+                    (params.RUN_JAR_AUDIT || params.PUBLISH_GITHUB || params.PUBLISH_MODRINTH ||
+                     params.PUBLISH_CURSEFORGE) } }
             steps {
                 archiveArtifacts artifacts: 'build/libs/**/*.jar', fingerprint: true, excludes: '**/*-sources.jar'
             }
@@ -657,7 +663,7 @@ pipeline {
         // a human is present to fill it in.
         stage('Release?') {
             when { expression { return !params.DIAGNOSE_HUD &&
-                    (params.PUBLISH_GITHUB || params.PUBLISH_MODRINTH) } }
+                    (params.PUBLISH_GITHUB || params.PUBLISH_MODRINTH || params.PUBLISH_CURSEFORGE) } }
             steps {
                 script {
                     // env.PUBLISH_NODE_FILTER was already computed in Build matrix, whose `when`
@@ -810,20 +816,58 @@ PY
                         # -Ppublish.nodes= value must be one quoted argument, not word-split by the shell.
                         if [ -n "$PUBLISH_NODE_FILTER" ]; then
                             if [ -s build/changelog.md ]; then
-                                ./gradlew chiseledPublish -Ppublish.nodes="$PUBLISH_NODE_FILTER" -Pchangelog="$(cat build/changelog.md)" --stacktrace
+                                ./gradlew chiseledPublish -Ppublish.task=publishModrinth -Ppublish.nodes="$PUBLISH_NODE_FILTER" -Pchangelog="$(cat build/changelog.md)" --stacktrace
                             else
-                                ./gradlew chiseledPublish -Ppublish.nodes="$PUBLISH_NODE_FILTER" --stacktrace
+                                ./gradlew chiseledPublish -Ppublish.task=publishModrinth -Ppublish.nodes="$PUBLISH_NODE_FILTER" --stacktrace
                             fi
                         else
                             if [ -s build/changelog.md ]; then
-                                ./gradlew chiseledPublish -Pchangelog="$(cat build/changelog.md)" --stacktrace
+                                ./gradlew chiseledPublish -Ppublish.task=publishModrinth -Pchangelog="$(cat build/changelog.md)" --stacktrace
                             else
-                                ./gradlew chiseledPublish --stacktrace
+                                ./gradlew chiseledPublish -Ppublish.task=publishModrinth --stacktrace
                             fi
                         fi
                     '''
                 }
                 script { notify("Modrinth publish done", "every version uploaded", 'white_check_mark') }
+            }
+        }
+
+        stage('Publish to CurseForge') {
+            when { expression { return params.PUBLISH_CURSEFORGE && env.DO_RELEASE == 'true' } }
+            steps {
+                script { notify("Publishing to CurseForge…", "uploading the matrix", 'rocket') }
+                // Same shape as Publish to Modrinth, one platform per stage: only this platform's token
+                // is bound and only its task runs, so neither stage can upload to the other platform.
+                // See the Publish to GitHub stage: env.RELEASE_NOTES, not params.CHANGELOG directly.
+                writeFile file: 'build/changelog.md', text: env.RELEASE_NOTES ?: ''
+                // env.PUBLISH_NODE_FILTER was already computed in Build matrix. See PUBLISH_NODES'
+                // own description, and chiseledPublish's publish.nodes property.
+                withCredentials([string(credentialsId: 'curseforge-token', variable: 'CURSEFORGE_TOKEN')]) {
+                    sh '''
+                        set -e
+                        export JAVA_HOME="$WORKSPACE/.jdk/temurin-21"
+                        export PATH="$JAVA_HOME/bin:$PATH"
+                        # chiseledPublish runs publishMods for every version (each with its source
+                        # active) — or only PUBLISH_NODE_FILTER's nodes. Same quoting requirement as
+                        # Build matrix's chiseledBuild call: node entries contain spaces, so the
+                        # -Ppublish.nodes= value must be one quoted argument, not word-split by the shell.
+                        if [ -n "$PUBLISH_NODE_FILTER" ]; then
+                            if [ -s build/changelog.md ]; then
+                                ./gradlew chiseledPublish -Ppublish.task=publishCurseforge -Ppublish.nodes="$PUBLISH_NODE_FILTER" -Pchangelog="$(cat build/changelog.md)" --stacktrace
+                            else
+                                ./gradlew chiseledPublish -Ppublish.task=publishCurseforge -Ppublish.nodes="$PUBLISH_NODE_FILTER" --stacktrace
+                            fi
+                        else
+                            if [ -s build/changelog.md ]; then
+                                ./gradlew chiseledPublish -Ppublish.task=publishCurseforge -Pchangelog="$(cat build/changelog.md)" --stacktrace
+                            else
+                                ./gradlew chiseledPublish -Ppublish.task=publishCurseforge --stacktrace
+                            fi
+                        fi
+                    '''
+                }
+                script { notify("CurseForge publish done", "every version uploaded", 'white_check_mark') }
             }
         }
     }

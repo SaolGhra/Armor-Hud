@@ -214,9 +214,13 @@ tasks.register<Copy>("buildAndCollect") {
     dependsOn("build", productionJar, productionSourcesJar)
 }
 
-// Modrinth publishing. Runs as a dry-run unless MODRINTH_TOKEN is set (so CI can rehearse safely).
+// Modrinth + CurseForge publishing. Dry-run unless MODRINTH_TOKEN or CURSEFORGE_TOKEN is set.
 publishMods {
-    val hasToken = providers.environmentVariable("MODRINTH_TOKEN").isPresent
+    // Dry-run unless a token is bound. Jenkins binds one platform's token per stage and runs only
+    // that platform's task (publishModrinth / publishCurseforge, via -Ppublish.task), so a bare
+    // publishMods with neither token set still exercises both uploads end to end, uploading nothing.
+    val hasToken = providers.environmentVariable("MODRINTH_TOKEN").isPresent ||
+        providers.environmentVariable("CURSEFORGE_TOKEN").isPresent
     dryRun = !hasToken
     file = productionJar.flatMap { it.archiveFile }
     type = STABLE
@@ -248,5 +252,17 @@ publishMods {
         // Quilt users get these via Quilted Fabric API / ModMenu's Quilt builds.
         requires { slug = "fabric-api" }
         optional { slug = "modmenu" }
+    }
+    curseforge {
+        projectId = "1838443"
+        accessToken = providers.environmentVariable("CURSEFORGE_TOKEN").orElse("")
+        minecraftVersions.addAll(common.mod.prop("mc_targets").split(" "))
+        javaVersions.add(java.targetCompatibility)
+        // Client-side only: the HUD draws on the client and does nothing on a dedicated server.
+        clientRequired = true
+        serverRequired = false
+        // Same dependencies as the modrinth {} block above; CurseForge uses the same slugs.
+        requires("fabric-api")
+        optional("modmenu")
     }
 }

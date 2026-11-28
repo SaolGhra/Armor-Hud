@@ -31,7 +31,8 @@ stonecutter registerChiseled tasks.register("chiseledBuild", stonecutter.chisele
     ofTask("buildAndCollect")
 }
 
-// Publishes every version to Modrinth (dry-run unless MODRINTH_TOKEN is set). Restrict to specific
+// Publishes every version to Modrinth and CurseForge (dry-run unless MODRINTH_TOKEN or
+// CURSEFORGE_TOKEN is set). Restrict to specific
 // nodes with -Ppublish.nodes="fabric 26.2;neoforge 26.2" (same "<loader> <mc>" format Jenkins'
 // HUD_NODES/PUBLISH_NODES parameters use) -- a mod.version bump for one new Minecraft version has
 // no reason to touch every other node's already-published Modrinth entry. Absent/blank means the
@@ -44,7 +45,9 @@ stonecutter registerChiseled tasks.register("chiseledPublish", stonecutter.chise
             .map { it.split(Regex("\\s+"), 2) }
         versions { branch, version -> wanted.any { it[0] == branch && it.getOrNull(1) == version.version } }
     }
-    ofTask("publishMods")
+    // -Ppublish.task=publishModrinth / publishCurseforge publishes to one platform only; Jenkins runs
+    // each from its own stage with only that platform's token bound. Absent means publishMods (both).
+    ofTask((findProperty("publish.task") as String?)?.trim()?.ifEmpty { null } ?: "publishMods")
 }
 
 // Prints every "<loader> <mc>" node that actually exists, one per line -- the authoritative source
