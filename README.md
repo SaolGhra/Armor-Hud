@@ -1,6 +1,8 @@
-# Armor HUD Mod
+# Armor HUD
 
-Welcome to the **Armor HUD Mod** repository! Created by [SaolGhra](https://github.com/SaolGhra), this mod enhances Minecraft by providing a clear and intuitive armor HUD.
+**Know your armour is about to break before it does.**
+
+Armor HUD puts your helmet, chestplate, leggings and boots on screen next to the hotbar, each with its own durability bar. No more opening your inventory mid-fight to check, and no more losing a netherite chestplate you forgot to mend.
 
 ## Sponsored: RealisticNode
 
@@ -8,35 +10,43 @@ Welcome to the **Armor HUD Mod** repository! Created by [SaolGhra](https://githu
 
 Want a server to play on with friends? [RealisticNode](https://realisticnode.com/floatweb) sponsors this mod. Use **[this link](https://realisticnode.com/floatweb)** and the code **FLOATWEB** for 10% off. Going through the link supports the mod at no extra cost to you.
 
-## Overview
-
-The Armor HUD Mod adds a visual overlay to Minecraft that displays your armor's condition with distinct icons and color-coded durability bars. This makes it easier to keep track of your armor’s health during gameplay.
-
 ## Features
 
-- **Visible Armor HUD:** Displays each piece of armor with clear icons.
-- **Durability Bars:** Shows armor durability with color coding:
-  - **Green:** High durability (above 75%)
-  - **Yellow:** Moderate durability (25%-75%)
-  - **Red:** Low durability (below 25%)
-  - **Black:** Lost durability
+- **All four armour pieces at a glance**, in clean slots that match the vanilla hotbar style.
+- **Durability bars that fade from green to yellow to red** as each piece wears down. Brand new armour stays clean, with no bar at all.
+- **Low durability warning:** a bobbing **!** appears on any piece that is nearly broken (below 20% by default).
+- **Durability points:** optionally show the exact uses left on each piece.
+- **Put it anywhere:** drag the HUD where you want it with Interactive Positioning, and choose a row or a column with Vertical Layout.
+- **Stays out of the way:** empty slots are not drawn, and the HUD hides with the rest of the interface when you press F1.
+- Works with elytras and modded armour too: anything worn in an armour slot shows up.
 
-## Installation
+## Settings
 
-1. Download the latest mod release from the [releases page](https://github.com/SaolGhra/Armor-Hud/releases).
-2. Place the mod file into the `mods` folder of your Minecraft installation.
-3. Launch Minecraft to see the new armor HUD.
+Open the config screen to change:
 
-## Contributing
+- HUD Visible
+- Show Warning Marks
+- Vertical Layout
+- Show Durability Points
+- Interactive Positioning (click and drag to move the HUD)
+- Reset to Defaults
 
-Contributions are welcome! If you have suggestions, bug reports, or would like to contribute code, please open an issue or submit a pull request.
+On Fabric and Quilt the screen opens from [Mod Menu](https://modrinth.com/mod/modmenu). On Forge and NeoForge it is under the mod's Config button in the Mods list. Everything is also saved in `config/armor_hud.json`.
 
-## Support
+## Install
 
-For any issues or questions, please visit the [issues page](https://github.com/SaolGhra/Armor-Hud/issues) or contact [SaolGhra](https://github.com/SaolGhra).
+- **Client side only.** Servers do not need it, so it works anywhere, including vanilla servers and Realms.
+- **Fabric and Quilt:** needs [Fabric API](https://modrinth.com/mod/fabric-api). Add [Mod Menu](https://modrinth.com/mod/modmenu) for the settings screen.
+- **Forge and NeoForge:** no extra mods needed.
+- Pick the file for your Minecraft version and loader from the Versions tab.
+
+## Links
+
+- Download: [Modrinth](https://modrinth.com/mod/armor-hud) or [Releases](https://github.com/SaolGhra/Armor-Hud/releases)
+- Bugs and ideas: [Issues](https://github.com/SaolGhra/Armor-Hud/issues)
+- Questions and suggestions: [Discord](https://discord.com/invite/BKdUzDfatf)
+- Also by me: [Elytra Swapper](https://modrinth.com/mod/elytra-swapper), swap your Elytra and chestplate with one key.
 
 ## License
 
-This mod is licensed under the [MIT License](LICENSE.txt).
-
-Thank you for using the Armor HUD Mod!
+[MIT](LICENSE.txt)
