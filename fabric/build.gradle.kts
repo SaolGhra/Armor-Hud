@@ -49,7 +49,8 @@ if (minecraft == "26.3") {
     // (enabled project-wide for build speed) -- without this, patchLwjglMrjar may not exist yet
     // when runClient's dependsOn tries to resolve it, depending on evaluation order.
     evaluationDependsOn(common.path)
-    tasks.named("runClient") {
+    // runClientGameTest launches through the same transformer, so it needs the patch too.
+    tasks.matching { it.name == "runClient" || it.name == "runClientGameTest" }.configureEach {
         dependsOn(common.tasks.named("patchLwjglMrjar"))
     }
 }

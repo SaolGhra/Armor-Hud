@@ -2,6 +2,7 @@ package com.saolghra.armor_hud.client.config;
 
 import com.saolghra.armor_hud.ArmorHudMath;
 import com.saolghra.armor_hud.config.ArmorHudConfig;
+import com.mojang.blaze3d.platform.InputConstants;
 
 // 26.1 renamed GuiGraphics -> GuiGraphicsExtractor (same package), and Screen's render(...) override
 // was renamed extractRenderState(...) to match — see ArmorHudOverlay for the full rationale. The
@@ -194,9 +195,12 @@ public class ArmorHudConfigScreen extends Screen {
     // MouseButtonEvent-based. The actual drag logic lives in these three version-agnostic helpers,
     // so only the thin overrides below need a Stonecutter guard. Each returns true if it consumed
     // the event.
+    //
+    // Left button is InputConstants.MOUSE_BUTTON_LEFT, never a literal 0: 26.3 moved input from GLFW
+    // to SDL, where left is 1 (and nothing is 0), so a hardcoded 0 silently ignored every click (#20).
 
     private boolean beginDrag(double mouseX, double mouseY, int button) {
-        if (interactiveMode && button == 0 && isWithinHud(mouseX, mouseY)) {
+        if (interactiveMode && button == InputConstants.MOUSE_BUTTON_LEFT && isWithinHud(mouseX, mouseY)) {
             dragging = true;
             dragStartX = (int) mouseX;
             dragStartY = (int) mouseY;
@@ -208,7 +212,7 @@ public class ArmorHudConfigScreen extends Screen {
     }
 
     private boolean endDrag(int button) {
-        if (dragging && button == 0) {
+        if (dragging && button == InputConstants.MOUSE_BUTTON_LEFT) {
             dragging = false;
             return true;
         }
