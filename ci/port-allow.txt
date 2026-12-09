@@ -1,0 +1,17 @@
+(^|\.)anthropic\.com$
+(^|\.)claude\.ai$
+(^|\.)gradle\.org$
+(^|\.)maven\.apache\.org$
+(^|\.)fabricmc\.net$
+(^|\.)architectury\.dev$
+(^|\.)neoforged\.net$
+(^|\.)minecraftforge\.net$
+(^|\.)kikugie\.dev$
+(^|\.)terraformersmc\.com$
+(^|\.)modrinth\.com$
+(^|\.)mojang\.com$
+(^|\.)minecraft\.net$
+(^|\.)foojay\.io$
+(^|\.)adoptium\.net$
+^github\.com$
+(^|\.)githubusercontent\.com$

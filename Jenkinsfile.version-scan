@@ -10,16 +10,18 @@
 //      with the `versions/<mc>/` directories in this repo.
 //   2. For anything missing: scaffold `versions/<mc>/gradle.properties` with real, resolved pins and
 //      add the version to settings.gradle.kts's `versions(...)` list(s).
-//   3. Compile ONLY the new node(s) — `chiseledBuild -Pbuild.nodes="fabric <mc>;neoforge <mc>"` —
-//      not the whole 45-node matrix.
-//   4. If it compiles: push the scaffold to a NEW branch `auto/mc-<mc>` (optionally opening a PR)
-//      and notify. If it does not: notify with the error and leave nothing behind.
+//   3. Compile ONLY the new node(s). If that fails, bump Architectury Loom (and the Architectury
+//      plugin) to the newest release and compile again.
+//   4. Still failing: the porting step (ci/port.sh) ports the code in a throwaway container with
+//      no credentials but its own, and hands back a patch. The pipeline checks the patch only
+//      touches what a port may touch (ci/port_guard.sh), rebuilds and unit-tests it itself, and
+//      proves every older node still builds to the same mod (ci/jar_equiv.py).
+//   5. Push one commit to `auto/mc-<mc>` and start the Armor-Hud job on it with AUTO_RELEASE: new
+//      nodes only, unit tests, jar audit, HUD check (one rerun), then publish with no prompt.
 //
-// It deliberately stops at "here is a draft". It does NOT edit Stonecutter guards, and a first clean
-// compile is explicitly NOT taken as evidence that the mod is correct on the new version — this
-// project's whole history is subtle Minecraft-API-boundary bugs that compiled fine and rendered
-// wrong (see .claude/docs/version-guards.md and the cross-loader testing notes). Merging the branch
-// is a human decision, and the real verification is the root Jenkinsfile's HUD check afterwards.
+// Owner's decision, 9 Dec 2026: a new Minecraft version releases on its own when the unit tests and
+// the HUD check pass. Any red anywhere stops it, pushes nothing that was not already pushed,
+// publishes nothing, and sends an ntfy alert with the line that failed.
 //
 // Forge is never scaffolded: it is permanently 1.20.1-only (binary-incompatible with NeoForge on
 // 1.21+), so "NeoForge released for a new version" never implies a new Forge node.
@@ -41,6 +43,180 @@ def notify(String title, String message, String tags = 'mag', String priority = 
     }
 }
 
+// The lines worth reading from a failed node build: javac errors (the API that moved), else
+// Gradle's "What went wrong" block, else the tail. Not `grep | head || fallback`: a pipeline's status
+// is head's, so the fallback would never fire.
+def compileErrors(String mc) {
+    return sh(returnStdout: true, script: """
+        LOG=build/nodebuild-${mc}.log
+        [ -f "\$LOG" ] || { echo '(no build log: failed before Gradle ran)'; exit 0; }
+        ERR=\$(grep -E '\\.java:[0-9]+: error:' "\$LOG" | head -12)
+        [ -n "\$ERR" ] || ERR=\$(sed -n '/^\\* What went wrong:/,/^\\* Try:/p' "\$LOG" | grep -v '^\\* Try:' | head -14)
+        [ -n "\$ERR" ] || ERR=\$(tail -20 "\$LOG")
+        printf '%s\\n' "\$ERR"
+    """).trim()
+}
+
+// Build only the given nodes and check their jars are real. A chiseled build can "succeed" with an
+// empty jar if a node's source was never generated (the documented Stonecutter trap).
+def buildNodes(String mc, String nodeList) {
+    withEnv(["BUILD_NODES=${nodeList}", "MC=${mc}"]) {
+        return sh(returnStatus: true, script: '''
+            set -e
+            set -o pipefail
+            export JAVA_HOME="$WORKSPACE/.jdk/temurin-21"
+            export PATH="$JAVA_HOME/bin:$PATH"
+            ./gradlew chiseledBuild -Pbuild.nodes="$BUILD_NODES" \
+                -x runGameTest -x runClientGameTest --stacktrace 2>&1 | tee "build/nodebuild-$MC.log"
+            VERSION=$(grep -E '^mod\\.version=' gradle.properties | cut -d= -f2)
+            FOUND=0
+            for jar in build/libs/$VERSION/*+$MC.jar; do
+                case "$jar" in *-sources.jar) continue;; esac
+                [ -f "$jar" ] || continue
+                SIZE=$(wc -c < "$jar")
+                CLASSES=$(unzip -l "$jar" | grep -c '\\.class' || true)
+                echo "  $(basename "$jar") ${SIZE}b ${CLASSES} classes"
+                [ "$SIZE" -gt 10000 ] && [ "$CLASSES" -gt 0 ] || { echo "!! $jar looks empty" | tee -a "build/nodebuild-$MC.log"; exit 1; }
+                FOUND=$((FOUND+1))
+            done
+            [ "$FOUND" -gt 0 ] || { echo "!! no jars produced for $MC" | tee -a "build/nodebuild-$MC.log"; exit 1; }
+            echo "$FOUND non-empty jar(s) for $MC"
+        ''') == 0
+    }
+}
+
+// Stop this version: no branch, no release, and an ntfy alert carrying the reason. Nothing has been
+// pushed when this runs; the working tree is put back for the next version (or the next run).
+def stopVersion(String mc, String reason, String detail) {
+    archiveArtifacts artifacts: "build/nodebuild-${mc}.log,build/port/**,build/unit.log,build/older-nodes.txt",
+                     allowEmptyArchive: true
+    notify("MC ${mc}: no release (${reason})",
+           "${detail ?: ''}\n\nNothing was pushed or published.\n${env.BUILD_URL}console",
+           'construction', 'high')
+    env.VERSION_STOPPED = 'true'   // post{failure} then knows the alert already went out
+    sh """
+        git checkout -f ${env.BASE_SHA} >/dev/null 2>&1 || true
+        git clean -fd versions/ >/dev/null 2>&1 || true
+    """
+    error("Minecraft ${mc}: ${reason}")
+}
+
+// The porting step (ci/port.sh), run headless in a throwaway container. Testing hooks:
+// PORT_REPLAY takes the port from an existing commit range instead, PORT_GUARD_TEST edits a CI file
+// after the port so the run must fail on the path check.
+def runPort(String mc, String nodeList) {
+    sh 'mkdir -p build/port'
+    if (params.PORT_REPLAY?.trim()) {
+        def range = params.PORT_REPLAY.trim().split(/\.\./)
+        withEnv(["FROM=${range[0]}", "TO=${range[1]}"]) {
+            sh '''
+                set -e
+                git diff --name-only "$FROM" "$TO" -- . ':!Jenkinsfile*' ':!ci' > build/port/replay-paths.txt
+                xargs git checkout "$TO" -- < build/port/replay-paths.txt
+                echo "PORT RESULT: OK (replayed $FROM..$TO)" > build/port/result.txt
+            '''
+        }
+    } else {
+        def rc = null
+        try {
+            withCredentials([string(credentialsId: 'claude-oauth-token', variable: 'CLAUDE_CODE_OAUTH_TOKEN')]) {
+                withEnv(["MC=${mc}", "NODES=${nodeList}", "PORT_TIMEOUT=${params.PORT_TIMEOUT_MIN}m"]) {
+                    rc = sh(returnStatus: true, script: '''
+                        set -e
+                        if ! command -v docker >/dev/null 2>&1; then
+                            curl -fsSL https://download.docker.com/linux/static/stable/x86_64/docker-27.5.1.tgz \
+                                | tar -xz -C /tmp && install /tmp/docker/docker /usr/local/bin/docker
+                        fi
+                        CI_DIR="$CI" bash "$CI/port.sh" "$MC" "$NODES"
+                    ''')
+                }
+            }
+        } catch (err) {
+            if (!"${err}".contains('claude-oauth-token')) { throw err }
+        }
+        if (rc == null) {
+            stopVersion(mc, 'claude-oauth-token missing',
+                        'The porting step needs the Jenkins secret text credential "claude-oauth-token" ' +
+                        '(the owner\'s `claude setup-token`). It does not exist yet.')
+        }
+        archiveArtifacts artifacts: 'build/port/**', allowEmptyArchive: true
+        def result = fileExists('build/port/result.txt') ? readFile('build/port/result.txt').trim() : ''
+        if (rc == 4) { stopVersion(mc, "porting step timed out after ${params.PORT_TIMEOUT_MIN} min", result) }
+        if (rc == 3) { stopVersion(mc, 'porting step needs a decision', result) }
+        if (rc != 0) { stopVersion(mc, "porting step failed (exit ${rc})", result) }
+        sh '''
+            set -e
+            [ -s build/port/port.patch ] || { echo "!! empty patch"; exit 1; }
+            git apply --whitespace=nowarn build/port/port.patch
+        '''
+    }
+    if (params.PORT_GUARD_TEST) {
+        echo 'PORT_GUARD_TEST: editing Jenkinsfile as a misbehaving porting step would; the guard must stop this run'
+        sh "echo '// guard test: written by the porting step' >> Jenkinsfile"
+    }
+    withEnv(["MC=${mc}"]) {
+        if (sh(returnStatus: true, script: '''
+                set -o pipefail
+                bash "$CI/port_guard.sh" "$PORT_BASE" "$MC" 2>&1 | tee build/port/guard.txt''') != 0) {
+            stopVersion(mc, 'GUARD: the port touched paths it may not',
+                        sh(returnStdout: true, script: 'grep -A8 GUARD build/port/guard.txt || true').trim())
+        }
+    }
+    archiveArtifacts artifacts: 'build/port/**', allowEmptyArchive: true
+}
+
+// Every node that existed before must compile to the same mod: same classes (javap, so a guard's
+// shifted line numbers do not count), same resources. Built twice, base and now, older nodes only.
+// Skipped when nothing outside versions/<mc>/ and settings.gradle.kts changed, since then no older
+// node's inputs changed at all.
+def olderNodesUnchanged(String mc, String nodeList) {
+    def touched = sh(returnStdout: true,
+            script: "git diff --name-only ${env.BASE_SHA} -- . ':!versions/${mc}' ':!settings.gradle.kts' ':!gradlew'").trim()
+    if (!touched) {
+        echo 'only versions/ and settings.gradle.kts changed: older nodes are unchanged by construction'
+        return
+    }
+    def older = []
+    def newNodes = nodeList.split(';') as List
+    loadNodeLines().each { n -> if (!newNodes.contains(n)) { older << n } }
+    echo "older-node check over ${older.size()} nodes, because these changed:\n${touched}"
+    withEnv(["OLDER=${older.join(';')}"]) {
+        def rc = sh(returnStatus: true, script: '''
+            set -e
+            set -o pipefail
+            export JAVA_HOME="$WORKSPACE/.jdk/temurin-21"
+            export PATH="$JAVA_HOME/bin:$PATH"
+            BASE_TREE="$WORKSPACE@base"
+            rm -rf "$BASE_TREE"; git worktree prune
+            git worktree add -q --detach "$BASE_TREE" "$BASE_SHA"
+            (cd "$BASE_TREE" && chmod +x gradlew && ./gradlew chiseledBuild -Pbuild.nodes="$OLDER" \
+                -x runGameTest -x runClientGameTest -q) > build/older-base.log 2>&1
+            ./gradlew chiseledBuild -Pbuild.nodes="$OLDER" -x runGameTest -x runClientGameTest -q \
+                > build/older-new.log 2>&1
+            python3 "$CI/jar_equiv.py" "$BASE_TREE/build/libs" build/libs --only "$OLDER" | tee build/older-nodes.txt
+        ''')
+        sh 'git worktree remove --force "$WORKSPACE@base" 2>/dev/null || true'
+        if (rc != 0) {
+            stopVersion(mc, 'an older node changed',
+                        sh(returnStdout: true, script: "grep -E 'DIFF|unchanged' build/older-nodes.txt || tail -5 build/older-new.log build/older-base.log").trim())
+        }
+    }
+}
+
+// "<loader> <mc>" for every node, from the Stonecutter tree itself.
+def loadNodeLines() {
+    def out = sh(returnStdout: true, script: '''
+        export JAVA_HOME="$WORKSPACE/.jdk/temurin-21" PATH="$WORKSPACE/.jdk/temurin-21/bin:$PATH"
+        ./gradlew printNodes -q
+    ''').trim()
+    def nodes = []
+    out.readLines().each { line ->
+        def parts = line.trim().split(/\s+/)
+        if (parts.size() == 2) { nodes << "${parts[0]} ${parts[1]}".toString() }
+    }
+    return nodes
+}
+
 pipeline {
     agent { label 'linux' }
 
@@ -49,11 +225,8 @@ pipeline {
                 description: 'Branch the scaffold is based on and diffed against. The job should be ' +
                         'configured to check this branch out; this is the name used for the PR base.')
         booleanParam(name: 'DRY_RUN', defaultValue: false,
-                description: 'Detect, scaffold and build, but push nothing and open no PR. Use this ' +
-                        'to exercise the pipeline without producing a branch.')
-        booleanParam(name: 'OPEN_PR', defaultValue: true,
-                description: 'Open a draft pull request for each pushed branch. Never fatal — the ' +
-                        'branch is the deliverable, the PR is convenience.')
+                description: 'Detect, scaffold, port and test, but push nothing and release nothing. Use ' +
+                        'this to exercise the pipeline without producing a branch.')
         string(name: 'FORCE_VERSION', defaultValue: '',
                 description: 'Comma-separated Minecraft versions to treat as if they were missing, ' +
                         'even though this repo already has them. Testing only: it re-derives their ' +
@@ -67,13 +240,32 @@ pipeline {
 
         string(name: 'NOTIFY_URL', defaultValue: 'https://notify.saolghra.co.uk/builds',
                 description: 'ntfy topic for notifications. Empty disables them.')
+        string(name: 'PORT_TIMEOUT_MIN', defaultValue: '45',
+                description: 'Wall-clock limit for the porting step, in minutes. On a timeout nothing ' +
+                        'is released and an alert is sent.')
+
+        // Testing only. Any of these sends the branch to auto-test/mc-<ver> instead of auto/.
+        booleanParam(name: 'PUBLISH_DRY_RUN', defaultValue: false,
+                description: 'Testing: run the whole chain, including the release build up to the ' +
+                        'Release? decision, but publish nothing.')
+        string(name: 'BASE_REF', defaultValue: '',
+                description: 'Testing: scan and scaffold as if the repo were at this commit (e.g. ' +
+                        '9b0f120, the commit before 26.4 was added, to replay 26.4). The CI scripts ' +
+                        'still come from this run.')
+        string(name: 'PORT_REPLAY', defaultValue: '',
+                description: 'Testing: instead of running the porting step, take the port from this ' +
+                        'commit range (e.g. 9b0f120..5284955, the hand port of 26.4). Everything ' +
+                        'after it (guard, rebuild, tests, older nodes, release) runs as normal.')
+        booleanParam(name: 'PORT_GUARD_TEST', defaultValue: false,
+                description: 'Testing: after the port, edit Jenkinsfile the way a misbehaving porting ' +
+                        'step would. The guard must fail the run.')
     }
 
     options {
         timestamps()
         disableConcurrentBuilds()
         buildDiscarder(logRotator(numToKeepStr: '60', daysToKeepStr: '365'))
-        timeout(time: 2, unit: 'HOURS')
+        timeout(time: 5, unit: 'HOURS')
     }
 
     environment {
@@ -119,8 +311,16 @@ pipeline {
                             echo "!! could not install python3 — the scanner needs it"; exit 1; }
                     fi
                     mkdir -p build
+                    # The CI scripts are run from a copy, so a BASE_REF replay (an older tree, older
+                    # ci/) still runs this run's scripts.
+                    rm -rf "$WORKSPACE@ci" && cp -r ci "$WORKSPACE@ci"
                 '''
                 script {
+                    env.CI = "${env.WORKSPACE}@ci"
+                    if (params.BASE_REF?.trim()) {
+                        sh "git checkout -f ${params.BASE_REF.trim()} && chmod +x gradlew && mkdir -p build"
+                        echo "BASE_REF: scanning as if the repo were at ${params.BASE_REF}"
+                    }
                     // Captured now so each version's scaffold branches off the pristine base rather
                     // than off the previous version's scaffold.
                     env.BASE_SHA = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
@@ -140,7 +340,7 @@ pipeline {
                 sh '''
                     set -e
                     set -o pipefail
-                    python3 ci/version_scan.py selftest --repo "$WORKSPACE" | tee build/selftest.txt
+                    python3 "$CI/version_scan.py" selftest --repo "$WORKSPACE" | tee build/selftest.txt
                 '''
             }
             post {
@@ -164,7 +364,7 @@ pipeline {
                         sh '''
                             set -e
                             set -o pipefail
-                            python3 ci/version_scan.py detect \
+                            python3 "$CI/version_scan.py" detect \
                                 --repo "$WORKSPACE" \
                                 --json build/scan.json \
                                 --versions-out build/scan-versions.txt \
@@ -184,7 +384,7 @@ pipeline {
             post { always { archiveArtifacts artifacts: 'build/scan.txt,build/scan.json', allowEmptyArchive: true } }
         }
 
-        stage('Scaffold and build') {
+        stage('Scaffold, port and release') {
             when { expression { return env.NEW_VERSIONS?.trim() } }
             steps {
                 script {
@@ -195,24 +395,25 @@ pipeline {
                     def slugs = env.NEW_VERSIONS.trim().readLines().collect { it.trim() }.findAll { it }
                     def done = []
                     def skipped = []
+                    def testRun = params.PUBLISH_DRY_RUN || params.BASE_REF?.trim() || params.PORT_REPLAY?.trim() || params.PORT_GUARD_TEST
 
                     for (slug in slugs) {
-                        def branchName = "auto/mc-${slug}"
+                        // A test run pushes to auto-test/, never to the auto/ name a real run owns.
+                        def branchName = "${testRun ? 'auto-test' : 'auto'}/mc-${slug}"
 
-                        // A daily cron must not re-open the same draft every morning while it waits
-                        // for a human. An existing remote branch means "already raised".
+                        // A daily cron must not raise the same version every morning. An existing
+                        // remote branch means "already raised" (released, or waiting on a human).
                         def exists = sh(script: "git ls-remote --heads origin ${branchName} | wc -l",
                                         returnStdout: true).trim()
                         if (exists != '0') {
-                            echo "${branchName} already exists on the remote — already raised, skipping"
+                            echo "${branchName} already exists on the remote: already raised, skipping"
                             skipped << slug
                             continue
                         }
 
                         // Each version scaffolds onto the pristine base, never onto its predecessor.
                         // gradlew is mode 100644 in the index, so every `git checkout -f` strips the
-                        // executable bit the Setup stage added — re-add it after each one or the
-                        // build stage dies with "Permission denied" before Gradle is even reached.
+                        // executable bit; re-add it after each one.
                         sh """
                             set -e
                             git checkout -f -B ${branchName} ${env.BASE_SHA}
@@ -220,260 +421,148 @@ pipeline {
                             chmod +x gradlew
                         """
 
-                        def report = ''
-                        def nodes = ''
-                        def mc = slug          // replaced from the report; equal for a brand-new version
-                        def failure = null
-                        try {
-                            report = sh(script: """
-                                set -e
-                                set -o pipefail
-                                python3 ci/version_scan.py scaffold ${slug} \
-                                    --repo "\$WORKSPACE" --pins build/scan.json
-                            """, returnStdout: true).trim()
-                            echo report
-                            mc = report.readLines().find { it.startsWith('mc ') }?.substring(3)?.trim() ?: slug
-
-                            // The scaffolder is only ever allowed to create versions/<mc>/ and edit
-                            // settings.gradle.kts. Anything else — a stray edit to the root
-                            // gradle.properties (mod.version!), to src/, to either Jenkinsfile — means
-                            // it did something it was not asked to, and the run stops rather than
-                            // pushing it. Cheap check, and it is the one that protects the live mod.
-                            // ':!.jdk' excludes the Temurin the Setup stage unpacks into the
-                            // workspace — it is agent scaffolding, not a repo change (it is also
-                            // .gitignore'd, so this is belt-and-braces). ':!gradlew' excludes the
-                            // chmod two lines above: it flips gradlew's mode to executable relative to
-                            // its 100644 mode in the index, which `git status` reports as a modified
-                            // path even though not one byte of its content changed.
-                            //
-                            // mc.replace('.', '\\.') -- ONE escaped backslash, not two: this is a
-                            // single-quoted Groovy string, so Groovy's own \\->\ unescaping already
-                            // happens once here. MC_RE's value needs to be the single-backslash regex
-                            // fragment "\." (one real backslash) so grep -E sees an escaped literal
-                            // dot; doubling it here produces "\\." in MC_RE's actual value, which in
-                            // ERE means "a literal backslash, then any character" -- matching no real
-                            // path and making this check reject every legitimate scaffold output.
-                            withEnv(["MC_RE=${mc.replace('.', '\\.')}"]) {
-                                sh '''
-                                    set -e
-                                    git status --porcelain -- ':!.jdk' ':!gradlew' | sed 's/^...//' > build/changed.txt
-                                    echo "changed paths:"; sed 's/^/  /' build/changed.txt
-                                    [ -s build/changed.txt ] || { echo "!! scaffold changed nothing"; exit 1; }
-                                    BAD=$(grep -vE "^(settings\\.gradle\\.kts|versions/$MC_RE/)" build/changed.txt || true)
-                                    if [ -n "$BAD" ]; then
-                                        echo "!! scaffold touched paths it must not:"; echo "$BAD"
-                                        exit 1
-                                    fi
-                                '''
-                            }
-
-                            nodes = report.readLines().find { it.startsWith('nodes ') }?.substring(6)?.trim()
-                            if (!nodes) { error("scaffold produced no node list for ${mc}") }
-                            echo "building only: ${nodes}"
-
-                            withEnv(["BUILD_NODES=${nodes}", "MC=${mc}"]) {
-                                sh '''
-                                    set -e
-                                    set -o pipefail
-                                    export JAVA_HOME="$WORKSPACE/.jdk/temurin-21"
-                                    export PATH="$JAVA_HOME/bin:$PATH"
-                                    # -Pbuild.nodes restricts chiseledBuild's expensive per-node work to
-                                    # just these; the whole matrix is 45 nodes and irrelevant here.
-                                    # Tee'd so the failure notification can quote the ACTUAL compile
-                                    # error rather than just linking to a console the reader is not
-                                    # looking at.
-                                    ./gradlew chiseledBuild -Pbuild.nodes="$BUILD_NODES" \
-                                        -x runGameTest -x runClientGameTest --stacktrace \
-                                        2>&1 | tee "build/nodebuild-$MC.log"
-                                '''
-                            }
-
-                            // A chiseled build can "succeed" while producing an empty jar if the
-                            // source was never generated for a node (the documented Stonecutter trap).
-                            // Assert the jars are real before calling this a pass.
-                            sh """
-                                set -e
-                                VERSION=\$(grep -E '^mod\\.version=' gradle.properties | cut -d= -f2)
-                                FOUND=0
-                                for jar in build/libs/\$VERSION/*+${mc}.jar; do
-                                    case "\$jar" in *-sources.jar) continue;; esac
-                                    [ -f "\$jar" ] || continue
-                                    SIZE=\$(wc -c < "\$jar")
-                                    CLASSES=\$(unzip -l "\$jar" | grep -c '\\.class' || true)
-                                    echo "  \$(basename "\$jar") \${SIZE}b \${CLASSES} classes"
-                                    [ "\$SIZE" -gt 10000 ] && [ "\$CLASSES" -gt 0 ] || {
-                                        echo "!! \$jar looks empty"; exit 1; }
-                                    FOUND=\$((FOUND+1))
-                                done
-                                [ "\$FOUND" -gt 0 ] || { echo "!! no jars produced for ${mc}"; exit 1; }
-                                echo "\$FOUND non-empty jar(s) for ${mc}"
-                            """
-                        } catch (err) {
-                            failure = err
-                        }
-
-                        if (failure != null) {
-                            // Expected outcome, not an anomaly: every Minecraft version so far has
-                            // needed new Stonecutter guards, and writing those is explicitly a human's
-                            // job. Report the error and leave NOTHING behind — no branch, no commit,
-                            // no half-scaffolded working tree for the next run to trip over.
-                            // The javac lines are what a human actually needs to see: they name the
-                            // symbol that moved, which is the whole content of "which guard is now
-                            // wrong". Fall back to the tail of the log if nothing looks like javac.
-                            // Three shapes, in order of usefulness: javac errors (the API boundary
-                            // that moved — the whole answer); Gradle's own "What went wrong" block
-                            // (dependency resolution, a pin that does not exist); otherwise the tail.
-                            // NOT `grep | head || fallback` — a pipeline's status is head's, so the
-                            // fallback would never fire and the notification would arrive empty.
-                            def errors = sh(script: """
-                                LOG=build/nodebuild-${mc}.log
-                                [ -f "\$LOG" ] || { echo '(no build log — failed before Gradle ran)'; exit 0; }
-                                ERR=\$(grep -E '\\.java:[0-9]+: error:' "\$LOG" | head -12)
-                                [ -n "\$ERR" ] || ERR=\$(sed -n '/^\\* What went wrong:/,/^\\* Try:/p' "\$LOG" \\
-                                                        | grep -v '^\\* Try:' | head -14)
-                                [ -n "\$ERR" ] || ERR=\$(tail -20 "\$LOG")
-                                printf '%s\\n' "\$ERR"
-                            """, returnStdout: true).trim()
-                            notify("MC ${mc}: scaffold does not compile",
-                                   "Fabric/NeoForge shipped ${mc}. Scaffolded (${nodes ?: '?'}) " +
-                                   "and it does not compile — almost certainly new Minecraft API " +
-                                   "boundaries needing Stonecutter guards, which this pipeline will " +
-                                   "not write.\n\n${errors}\n\n" +
-                                   "Nothing was pushed; no branch left behind.\n${env.BUILD_URL}console",
-                                   'construction', 'high')
-                            sh """
-                                set -e
-                                git checkout -f ${env.BASE_SHA}
-                                git clean -fd versions/
-                                git branch -D ${branchName} 2>/dev/null || true
-                            """
-                            error("Minecraft ${mc} scaffold failed to build: ${failure}")
-                        }
-
-                        // Success. Commit exactly the two scaffolded paths — never `git add -A`, so
-                        // there is no way for a stray file (or mod.version) to ride along.
-                        def warnings = report.readLines().findAll { it.startsWith('warn ') }
-                                             .collect { it.substring(5) }
+                        def report = sh(script: """
+                            set -e
+                            set -o pipefail
+                            python3 "\$CI/version_scan.py" scaffold ${slug} --repo "\$WORKSPACE" --pins build/scan.json
+                        """, returnStdout: true).trim()
+                        echo report
+                        def mc = report.readLines().find { it.startsWith('mc ') }?.substring(3)?.trim() ?: slug
+                        def nodes = report.readLines().find { it.startsWith('nodes ') }?.substring(6)?.trim()
+                        if (!nodes) { error("scaffold produced no node list for ${mc}") }
+                        // "fabric 26.4; neoforge 26.4" -> "fabric 26.4;neoforge 26.4", the shape
+                        // -Pbuild.nodes and the release job's node filters take.
+                        def nodeList = nodes.split(';').collect { it.trim() }.findAll { it }.join(';')
                         def pins = report.readLines().find { it.startsWith('pins ') }?.substring(5) ?: ''
-                        def loaders = (report.readLines().find { it.startsWith('nodes ') } ?: '')
-                                .replace('nodes ', '').split(';').collect { it.trim().split(' ')[0] }.join(', ')
+                        def loaders = nodes.split(';').collect { it.trim().split(' ')[0] }.join(', ')
                         def kind = report.readLines().find { it.startsWith('kind ') }?.substring(5)?.trim() ?: 'new'
-                        def subject = kind == 'neoforge-catchup'
-                                ? "feat: add NeoForge support for Minecraft ${mc}"
-                                : "feat: scaffold Minecraft ${mc} (${loaders})"
+                        def notes = []
+
+                        // The scaffolder may only create versions/<mc>/ and edit settings.gradle.kts.
+                        // Anything else (mod.version, src/, either Jenkinsfile) means it did something
+                        // it was not asked to, and the run stops before pushing it.
+                        withEnv(["MC_RE=${mc.replace('.', '\\.')}"]) {
+                            sh '''
+                                set -e
+                                git status --porcelain -- ':!.jdk' ':!gradlew' | sed 's/^...//' > build/changed.txt
+                                echo "changed paths:"; sed 's/^/  /' build/changed.txt
+                                [ -s build/changed.txt ] || { echo "!! scaffold changed nothing"; exit 1; }
+                                BAD=$(grep -vE "^(settings\\.gradle\\.kts|versions/$MC_RE/)" build/changed.txt || true)
+                                if [ -n "$BAD" ]; then
+                                    echo "!! scaffold touched paths it must not:"; echo "$BAD"
+                                    exit 1
+                                fi
+                            '''
+                        }
+
+                        // 1. As scaffolded.
+                        def ok = buildNodes(mc, nodeList)
+
+                        // 2. Newer build plugins. A new Minecraft version often outgrows Loom before it
+                        //    outgrows any mod code (26.4: "3-mojang" NumberFormatException in Loom
+                        //    1.17.491, fixed by 1.17.495).
+                        if (!ok) {
+                            def bumped = sh(script: 'python3 "$CI/version_scan.py" bump-plugins --repo "$WORKSPACE"',
+                                            returnStdout: true).trim()
+                            echo bumped
+                            def changes = bumped.readLines().findAll { it.startsWith('bumped ') }.collect { it.substring(7) }
+                            if (changes) {
+                                notes << "Build plugins bumped: ${changes.join(', ')}"
+                                ok = buildNodes(mc, nodeList)
+                            }
+                        }
+
+                        // 3. The porting step. Everything up to here is committed locally first, so
+                        //    the port's diff is measured against exactly what it was handed.
+                        if (!ok) {
+                            sh """
+                                set -e
+                                git add -A -- versions/ settings.gradle.kts stonecutter.gradle.kts
+                                git -c user.name=SaolGhra -c user.email=47499708+SaolGhra@users.noreply.github.com \
+                                    commit -q -m "scaffold ${mc}"
+                                cp build/nodebuild-${mc}.log build/port-input.log
+                            """
+                            env.PORT_BASE = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+                            runPort(mc, nodeList)
+                            notes << "Ported by the porting step (transcript in the scan build's artifacts)"
+                            if (!buildNodes(mc, nodeList)) {
+                                stopVersion(mc, 'the port does not compile when the pipeline rebuilds it', compileErrors(mc))
+                            }
+                        }
+
+                        // Unit tests on the ported tree.
+                        if (sh(returnStatus: true, script: '''
+                                set -o pipefail
+                                export JAVA_HOME="$WORKSPACE/.jdk/temurin-21" PATH="$WORKSPACE/.jdk/temurin-21/bin:$PATH"
+                                ./gradlew :1.21.5:test --stacktrace 2>&1 | tee build/unit.log''') != 0) {
+                            stopVersion(mc, 'unit tests failed',
+                                        sh(returnStdout: true, script: "grep -m3 -E 'FAILED|error:' build/unit.log || true").trim())
+                        }
+
+                        // Every older node must build to the same mod as before. Skipped only when
+                        // nothing an older node compiles from was touched.
+                        olderNodesUnchanged(mc, nodeList)
+
+                        // One commit: scaffold + plugin bump + port. The trailer marks it for the
+                        // release job, which skips re-releasing it after landing it.
+                        def subject = kind == 'neoforge-catchup' ? "feat: add NeoForge support for Minecraft ${mc}"
+                                                                  : "feat: add Minecraft ${mc} (${loaders})"
+                        withEnv(["SUBJECT=${subject}", "PINS=${pins}", "NOTES=${notes.join('\n')}", "MC=${mc}"]) {
+                            sh '''
+                                set -e
+                                git reset -q --soft "$BASE_SHA"
+                                git add -A -- versions/ settings.gradle.kts stonecutter.gradle.kts build.gradle.kts \
+                                    fabric/build.gradle.kts neoforge/build.gradle.kts src/ fabric/src/ neoforge/src/
+                                {
+                                    echo "$SUBJECT"
+                                    echo
+                                    echo "Added by the version scan. Pins: $PINS"
+                                    [ -n "$NOTES" ] && { echo; echo "$NOTES"; }
+                                    echo
+                                    echo "Auto-release: mc-$MC"
+                                } > build/commitmsg.txt
+                                git -c user.name=SaolGhra -c user.email=47499708+SaolGhra@users.noreply.github.com \
+                                    commit -q -F build/commitmsg.txt
+                                git show --stat HEAD | head -40
+                                git diff "$BASE_SHA" HEAD > "build/mc-$MC.diff"
+                            '''
+                        }
+                        archiveArtifacts artifacts: "build/mc-${mc}.diff", allowEmptyArchive: true
 
                         if (params.DRY_RUN) {
-                            echo "DRY_RUN: would have pushed ${branchName}"
-                            sh """
-                                set -e
-                                git checkout -f ${env.BASE_SHA}
-                                git clean -fd versions/
-                                git branch -D ${branchName} 2>/dev/null || true
-                            """
+                            echo "DRY_RUN: would push ${branchName} and start the release"
                             done << slug
-                            continue
-                        }
-
-                        withCredentials([string(credentialsId: 'github-token', variable: 'GH_TOKEN')]) {
-                            withEnv(["MC=${mc}", "BR=${branchName}", "LOADERS=${loaders}",
-                                     "PINS=${pins}", "WARNINGS=${warnings.join('\n')}",
-                                     "SUBJECT=${subject}", "PR_BASE=${params.BASE_BRANCH}"]) {
-                                sh '''
-                                    set -e
-                                    # Identity matches the repo's existing history exactly; the
-                                    # GitHub-linked noreply address is what makes the commit show as
-                                    # SaolGhra's rather than as an unverified stranger.
-                                    git config user.name  "SaolGhra"
-                                    git config user.email "47499708+SaolGhra@users.noreply.github.com"
-
-                                    git add "versions/$MC/gradle.properties" settings.gradle.kts
-                                    {
-                                        echo "$SUBJECT"
-                                        echo
-                                        echo "Auto-generated by Jenkinsfile.version-scan. Pins resolved from"
-                                        echo "Fabric meta, Fabric API maven, NeoForge maven and Modrinth:"
-                                        echo
-                                        echo "  $PINS"
-                                        echo
-                                        echo "The new node(s) compile clean as-is. This is a DRAFT: a clean"
-                                        echo "compile has never been sufficient on this project, and no"
-                                        echo "Stonecutter guards were reviewed or written. Run the HUD check"
-                                        echo "before merging."
-                                        if [ -n "$WARNINGS" ]; then
-                                            echo
-                                            echo "Needs a look:"
-                                            echo "$WARNINGS" | sed 's/^/  - /'
-                                        fi
-                                    } > build/commitmsg.txt
-                                    git commit -q -F build/commitmsg.txt
-
-                                    # Token on the URL, not in a config file, and never echoed. Jenkins
-                                    # masks the credential in the log regardless.
-                                    set +x
-                                    git push -q "https://x-access-token:$GH_TOKEN@github.com/$GH_REPO.git" \
-                                        "HEAD:refs/heads/$BR"
-                                    set -x
-                                    echo "pushed $BR"
-                                '''
-
-                                if (params.OPEN_PR) {
-                                    // Convenience only — the branch is already pushed, so a PR API
-                                    // failure (permissions, a PR template hook, GitHub having a bad
-                                    // day) must not turn a good result red.
+                        } else {
+                            withCredentials([usernamePassword(credentialsId: 'github-token',
+                                    usernameVariable: 'GH_USER', passwordVariable: 'GH_TOKEN')]) {
+                                withEnv(["BR=${branchName}"]) {
                                     sh '''
-                                        set -e
-                                        python3 - > build/pr.json <<'PY'
-import json, os
-mc = os.environ['MC']; br = os.environ['BR']; base = os.environ['PR_BASE']
-loaders = os.environ['LOADERS']; pins = os.environ['PINS']
-warnings = [w for w in (os.environ.get('WARNINGS') or '').split('\\n') if w]
-body = [
-    f"Automated scaffold for **Minecraft {mc}** ({loaders}), opened by `Jenkinsfile.version-scan`.",
-    "",
-    "Pins resolved from Fabric meta, the Fabric API maven, the NeoForge maven and Modrinth:",
-    "",
-    "```", pins, "```",
-    "",
-    "The new node(s) **compile clean** with no changes to the shared source.",
-    "",
-    "### This is a draft, not a release",
-    "",
-    "A clean first compile has never been sufficient on this project — every Minecraft version so "
-    "far has had API boundaries that compiled and then rendered wrong. No Stonecutter guards were "
-    "reviewed or written here, and nothing was published. Before merging:",
-    "",
-    "- read the version-guard table and check the boundaries that moved",
-    "- run the root pipeline's HUD check for the new node(s)",
-    "- do not bump `mod.version` from this branch",
-]
-if warnings:
-    body += ["", "### Needs a look", ""] + [f"- {w}" for w in warnings]
-print(json.dumps({"title": f"Scaffold Minecraft {mc} ({loaders})", "head": br,
-                  "base": base, "body": "\\n".join(body), "draft": True}))
-PY
-                                        curl -sS -X POST \
-                                            -H "Authorization: Bearer $GH_TOKEN" \
-                                            -H "Accept: application/vnd.github+json" \
-                                            -d @build/pr.json \
-                                            "https://api.github.com/repos/$GH_REPO/pulls" \
-                                            | grep -oE '"html_url": *"[^"]*/pull/[0-9]+"' | head -1 \
-                                            || echo "(PR not opened — branch $BR is pushed regardless)"
+                                        set +x
+                                        git push -q "https://x-access-token:$GH_TOKEN@github.com/$GH_REPO.git" "HEAD:refs/heads/$BR"
+                                        echo "pushed $BR"
                                     '''
                                 }
                             }
+                            // The release: only the new nodes, unit tests, jar audit, HUD check (one
+                            // rerun), then publish with no prompt. Not waited on, so this agent is
+                            // freed before the release build needs one (one build at a time).
+                            build job: 'Armor-Hud', wait: false, parameters: [
+                                string(name: 'RELEASE_REF', value: branchName),
+                                booleanParam(name: 'AUTO_RELEASE', value: true),
+                                booleanParam(name: 'PUBLISH_DRY_RUN', value: params.PUBLISH_DRY_RUN),
+                                string(name: 'HUD_NODES', value: nodeList),
+                                string(name: 'PUBLISH_NODES', value: nodeList),
+                                text(name: 'CHANGELOG', value: "Support for Minecraft ${mc}"),
+                            ]
+                            notify("MC ${mc}: ready, release build started",
+                                   "${loaders} for ${mc} built and passed the unit tests. " +
+                                   (notes ? notes.join('. ') + '. ' : '') +
+                                   "Armor-Hud now runs the jar audit and HUD check on ${branchName} and " +
+                                   (params.PUBLISH_DRY_RUN ? 'publishes nothing (dry run).' : 'publishes if they pass.'),
+                                   'sparkles', 'default')
+                            done << slug
                         }
 
-                        notify("MC ${slug} scaffolded — review ${branchName}",
-                               "Fabric/NeoForge released ${mc}. Scaffolded (${loaders}) and it compiles " +
-                               "clean.\n\n${pins}\n\n" +
-                               (warnings ? "Needs a look:\n- " + warnings.join("\n- ") + "\n\n" : "") +
-                               "DRAFT ONLY — no guards reviewed, nothing published, mod.version untouched. " +
-                               "Run the HUD check before merging.\n\n" +
-                               "https://github.com/${env.GH_REPO}/tree/${branchName}",
-                               'sparkles', 'high')
-                        done << slug
-
-                        // Back to the pristine base for the next version in the list.
                         sh """
                             set -e
                             git checkout -f ${env.BASE_SHA}
@@ -481,7 +570,7 @@ PY
                         """
                     }
 
-                    echo "scaffolded: ${done ?: 'none'}; already raised: ${skipped ?: 'none'}"
+                    echo "raised: ${done ?: 'none'}; already raised: ${skipped ?: 'none'}"
                     currentBuild.description = done ? "new: ${done.join(', ')}" : 'nothing new'
                 }
             }
@@ -494,12 +583,17 @@ PY
                 // Distinct from the per-version "does not compile" notification above, which is an
                 // expected outcome. This one means the SCANNER broke — an upstream API moved, the
                 // agent lost network, credentials expired.
-                notify('Version scan FAILED', "${env.BUILD_URL}", 'rotating_light', 'high')
+                if (env.VERSION_STOPPED != 'true') {
+                    notify('Version scan FAILED', "${env.BUILD_URL}", 'rotating_light', 'high')
+                }
             }
         }
         always {
             archiveArtifacts artifacts: 'build/scan.txt,build/scan.json,build/selftest.txt',
                              allowEmptyArchive: true
+        }
+        cleanup {
+            sh 'rm -rf "$WORKSPACE@ci" "$WORKSPACE@base"'
             cleanWs()
         }
     }
@@ -533,9 +627,11 @@ PY
 //     first manual run. Jenkins ignores a declarative `triggers` block until the job has been built
 //     once — that first manual run is what arms it.
 //
-//  6. Credentials used: `github-token` (the same string credential the existing job uses for
-//     releases). It needs `contents:write` to push the branch, and `pull_requests:write` if OPEN_PR
-//     stays ticked. Nothing else is needed — this job never touches the Modrinth token.
+//  6. Credentials used: `github-token` (username + PAT, the one the existing job checks out with;
+//     needs contents:write to push auto/ branches) and `claude-oauth-token` (secret text: the owner's
+//     `claude setup-token`, used only by the porting step and only inside its container). Without
+//     `claude-oauth-token` everything still runs; a version that needs porting stops with
+//     "claude-oauth-token missing". No Modrinth or CurseForge token is ever bound in this job.
 //
 //  7. Concurrency: `disableConcurrentBuilds()` is set here, and this job shares GRADLE_USER_HOME
 //     with the main one. That sharing is intentional (the dependency cache is the expensive part)

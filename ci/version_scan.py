@@ -29,6 +29,7 @@ Usage:
     version_scan.py detect  [--json FILE] [--repo DIR] [--force-missing MC]
     version_scan.py scaffold MC --pins FILE [--repo DIR]
     version_scan.py selftest [--repo DIR] [--only MC,MC,...]
+    version_scan.py bump-plugins [--repo DIR]
 """
 
 from __future__ import annotations
@@ -555,6 +556,91 @@ def nodes_for(entry: dict) -> list[str]:
     return nodes
 
 
+# -------------------------------------------------------------------- plugin bumps
+
+ARCH_MAVEN = "https://maven.architectury.dev"
+
+# The build plugins a new Minecraft version most often outgrows. Loom is the usual one: 26.4 shipped
+# LWJGL as "3.4.3-mojang" and Loom 1.17.491 died parsing it (NumberFormatException "3-mojang") before
+# a single line of mod code was compiled. Each entry: plugin id regex in stonecutter.gradle.kts, and
+# the marker artifacts whose maven-metadata must ALL carry a version before it is used (the three
+# loom ids share one version and are published separately).
+PLUGIN_BUMPS = {
+    "architectury-loom": (
+        r'id\("dev\.architectury\.loom(?:-remap|-no-remap)?"\) version "([^"]+)"',
+        ["dev/architectury/loom/dev.architectury.loom.gradle.plugin",
+         "dev/architectury/loom-remap/dev.architectury.loom-remap.gradle.plugin",
+         "dev/architectury/loom-no-remap/dev.architectury.loom-no-remap.gradle.plugin"],
+    ),
+    "architectury-plugin": (
+        r'id\("architectury-plugin"\) version "([^"]+)"',
+        ["architectury-plugin/architectury-plugin.gradle.plugin"],
+    ),
+}
+
+
+def _plain_key(version: str) -> tuple[int, ...] | None:
+    """Sort key for a plain dotted release (1.17.495). Anything else (-SNAPSHOT, -rc) is None."""
+    return tuple(int(p) for p in version.split(".")) if RELEASE_RE.match(version) else None
+
+
+def newest_plugin(markers: list[str]) -> str | None:
+    """The newest plain release published under EVERY marker, or None."""
+    common = None
+    for marker in markers:
+        found = {v for v in maven_versions(f"{ARCH_MAVEN}/{marker}/maven-metadata.xml") if _plain_key(v)}
+        common = found if common is None else common & found
+    return max(common, key=_plain_key) if common else None
+
+
+def bump_plugins(repo: str, *, newest=newest_plugin) -> list[str]:
+    """Move each plugin in PLUGIN_BUMPS to its newest release, never backwards and never within the
+    same major (a major bump is a migration, not a bump). Edits stonecutter.gradle.kts in place and
+    returns "<plugin> <old> -> <new>" lines; empty when nothing newer exists."""
+    path = os.path.join(repo, "stonecutter.gradle.kts")
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    changes = []
+    for name, (pattern, markers) in PLUGIN_BUMPS.items():
+        current = sorted(set(re.findall(pattern, text)))
+        if len(current) != 1:
+            raise SystemExit(f"!! {name}: expected one version in stonecutter.gradle.kts, found {current}")
+        old = current[0]
+        new = newest(markers)
+        if not new or not _plain_key(old) or _plain_key(new) <= _plain_key(old):
+            continue
+        if _plain_key(new)[0] != _plain_key(old)[0]:
+            print(f"warn {name} {new} is a new major over {old}; not bumped")
+            continue
+        text = re.sub(pattern, lambda m: m.group(0).replace(f'"{old}"', f'"{new}"'), text)
+        changes.append(f"{name} {old} -> {new}")
+    if changes:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    return changes
+
+
+def _bump_selfcheck() -> None:
+    """Runs offline against a fake stonecutter.gradle.kts: `version_scan.py bump-plugins --check`."""
+    import tempfile
+    sample = (
+        'id("dev.architectury.loom") version "1.17.491" apply false\n'
+        'id("dev.architectury.loom-remap") version "1.17.491" apply false\n'
+        'id("dev.architectury.loom-no-remap") version "1.17.491" apply false\n'
+        'id("architectury-plugin") version "3.5.169" apply false\n'
+    )
+    fake = {"architectury-loom": "1.17.495", "architectury-plugin": "4.0.0"}
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "stonecutter.gradle.kts"), "w") as fh:
+            fh.write(sample)
+        changes = bump_plugins(d, newest=lambda m: fake["architectury-plugin" if "architectury-plugin/" in m[0]
+                                                         else "architectury-loom"])
+        out = open(os.path.join(d, "stonecutter.gradle.kts")).read()
+    assert changes == ["architectury-loom 1.17.491 -> 1.17.495"], changes
+    assert out.count('"1.17.495"') == 3 and '"3.5.169"' in out, out  # major bump refused
+    print("bump-plugins selfcheck ok")
+
+
 # ------------------------------------------------------------------------ selftest
 
 
@@ -651,8 +737,23 @@ def main() -> int:
                        help="re-derive every existing node's pins and compare")
     t.add_argument("--only", default="", help="comma-separated subset of versions to check")
 
+    b = sub.add_parser("bump-plugins", parents=[common],
+                       help="move Architectury Loom (and its plugin) to the newest release")
+    b.add_argument("--check", action="store_true", help="offline self-check of the rewrite only")
+
     args = ap.parse_args()
     repo = os.path.abspath(args.repo)
+
+    if args.cmd == "bump-plugins":
+        if args.check:
+            _bump_selfcheck()
+            return 0
+        changes = bump_plugins(repo)
+        for change in changes:
+            print(f"bumped {change}")
+        if not changes:
+            print("nothing newer to bump to")
+        return 0
 
     if args.cmd == "selftest":
         only = [v for v in args.only.split(",") if v]
