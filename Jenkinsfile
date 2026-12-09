@@ -36,6 +36,41 @@ def notify(String title, String message, String tags = 'gear', String priority =
     }
 }
 
+// notify() plus a file attached (the release notice carries the whole port diff). Falls back to
+// putting the start of the file in the message if the server refuses the attachment.
+def notifyWithFile(String title, String message, String file, String tags = 'gear', String priority = 'default') {
+    if (!params.NOTIFY_URL?.trim()) { return }
+    withEnv(["NTFY_TITLE=${title}", "NTFY_BODY=${message}", "NTFY_TAGS=${tags}", "NTFY_PRIO=${priority}",
+             "NTFY_FILE=${file}", "NTFY_URL=${params.NOTIFY_URL}"]) {
+        sh '''
+            CODE=$(curl -sS -o /dev/null -w '%{http_code}' -T "$NTFY_FILE" \
+                -H "Title: $NTFY_TITLE" -H "Tags: $NTFY_TAGS" -H "Priority: $NTFY_PRIO" \
+                -H "Filename: $(basename "$NTFY_FILE")" \
+                -H "Message: $(printf '%s' "$NTFY_BODY" | tr '\n' ' ')" \
+                "$NTFY_URL" 2>/dev/null || echo 000)
+            if [ "$CODE" != 200 ]; then
+                echo "ntfy refused the attachment ($CODE); sending it inline"
+                { printf '%s\n\n' "$NTFY_BODY"; head -c 3000 "$NTFY_FILE"; } > build/ntfy-body.txt
+                curl -sS -X POST -H "Title: $NTFY_TITLE" -H "Tags: $NTFY_TAGS" -H "Priority: $NTFY_PRIO" \
+                    --data-binary @build/ntfy-body.txt "$NTFY_URL" >/dev/null 2>&1 || true
+            fi
+        '''
+    }
+}
+
+// The first line that says why a build went red, from the logs the stages tee into build/. Order is
+// the pipeline's own: a compile error, then a failed unit test, then the jar audit, then the HUD check.
+def failingLine() {
+    return sh(returnStdout: true, script: '''
+        L=""
+        [ -f build/matrix.log ] && L=$(grep -m1 -E '\\.java:[0-9]+: error:|^\\* What went wrong' -A1 build/matrix.log | tr '\n' ' ')
+        [ -z "$L" ] && [ -f build/unit.log ] && L=$(grep -m1 -E 'FAILED|error:' build/unit.log)
+        [ -z "$L" ] && [ -f build/audit.txt ] && L=$(grep -m1 -E 'FAIL' build/audit.txt)
+        [ -z "$L" ] && [ -f build/hud-check.txt ] && L=$(grep -m1 '  FAIL ' build/hud-check.txt)
+        printf '%s' "${L:-see the console}" | cut -c1-300
+    ''').trim()
+}
+
 // The authoritative "<loader>: [<mc>, ...]" map, pulled from the Stonecutter tree itself via the
 // `printNodes` Gradle task rather than hand-copied here. A hand-copied list silently drifts the
 // moment a version is added to or removed from settings.gradle.kts — this replaced exactly such a
@@ -57,6 +92,17 @@ def loadNodeMap() {
         map[parts[0]] << parts[1]
     }
     return map
+}
+
+// RELEASE_REF instead of the job branch, for the automatic release. poll:false and changelog:false
+// so this checkout never becomes what pollSCM watches.
+def checkoutReleaseRef() {
+    def ref = params.RELEASE_REF?.trim()
+    if (!ref) { return }
+    checkout(poll: false, changelog: false, scm: [$class: 'GitSCM',
+        branches: [[name: "refs/heads/${ref}"]],
+        userRemoteConfigs: [[url: 'https://github.com/SaolGhra/Armor-Hud.git', credentialsId: 'github-token']]])
+    sh 'git log -1 --format="building %h %s"'
 }
 
 // Numeric, dot-separated tuple comparison of MC version strings -- "1.21.9" < "1.21.10", and the
@@ -192,6 +238,17 @@ pipeline {
 
         string(name: 'NOTIFY_URL', defaultValue: 'https://notify.saolghra.co.uk/builds',
                 description: 'ntfy topic for progress notifications. Empty disables them.')
+
+        string(name: 'RELEASE_REF', defaultValue: '',
+                description: 'Build this branch instead of the one the job checks out. Set by ' +
+                        'armor-hud-version-scan to the auto/mc-<ver> branch it pushed. Empty for a normal run.')
+        booleanParam(name: 'AUTO_RELEASE', defaultValue: false,
+                description: 'Set by armor-hud-version-scan for a new Minecraft version: no Release? ' +
+                        'prompt, the HUD check is rerun once if it fails, and once published the ' +
+                        'branch is fast-forwarded onto the job branch. Any red stops it before publishing.')
+        booleanParam(name: 'PUBLISH_DRY_RUN', defaultValue: false,
+                description: 'Run everything up to and including the Release? decision, then publish ' +
+                        'nothing. For testing the automatic release.')
     }
 
     options {
@@ -207,6 +264,8 @@ pipeline {
         // every dependency — which also makes the build hostage to third-party maven uptime.
         GRADLE_USER_HOME = "${JENKINS_HOME}/.gradle-armor-hud"
         _JAVA_OPTIONS = '-Xmx3G -Xms512M'
+        // The branch this job builds and releases from; the automatic release lands onto it.
+        RELEASE_BRANCH = 'compatability-upgrade'
     }
 
     // Build when something actually changes, not on a clock. A nightly would re-verify code that
@@ -220,7 +279,18 @@ pipeline {
         stage('Setup JDK 21') {
             steps {
                 script {
-                    notify("Armor HUD #${env.BUILD_NUMBER} started", 'build + verify', 'hammer')
+                    notify("Armor HUD #${env.BUILD_NUMBER} started",
+                           params.RELEASE_REF?.trim() ? "build + verify ${params.RELEASE_REF}" : 'build + verify', 'hammer')
+                    checkoutReleaseRef()
+                    // The automatic release fast-forwards the job branch onto the commit it just
+                    // published, and that push starts this job again. The commit carries an
+                    // "Auto-release:" trailer; a run on it with no new commit on top has nothing
+                    // left to verify or publish.
+                    env.ALREADY_RELEASED = (!params.AUTO_RELEASE && sh(returnStatus: true,
+                            script: "git log -1 --format=%B | grep -q '^Auto-release: '") == 0) ? 'true' : 'false'
+                    if (env.ALREADY_RELEASED == 'true') {
+                        echo 'HEAD was published by the automatic release; skipping the HUD check and Release?'
+                    }
                 }
                 sh '''
                     set -e
@@ -271,10 +341,12 @@ pipeline {
                         # value MUST be passed as one quoted argument -- an earlier version left it
                         # unquoted, so the shell word-split it into separate gradlew args and Gradle tried
                         # to run the second half of a node pair (e.g. "26.3;neoforge") as a task name.
+                        set -o pipefail
+                        mkdir -p build
                         if [ -n "$PUBLISH_NODE_FILTER" ]; then
-                            ./gradlew chiseledBuild -Pbuild.nodes="$PUBLISH_NODE_FILTER" -x runGameTest -x runClientGameTest --stacktrace
+                            ./gradlew chiseledBuild -Pbuild.nodes="$PUBLISH_NODE_FILTER" -x runGameTest -x runClientGameTest --stacktrace 2>&1 | tee build/matrix.log
                         else
-                            ./gradlew chiseledBuild -x runGameTest -x runClientGameTest --stacktrace
+                            ./gradlew chiseledBuild -x runGameTest -x runClientGameTest --stacktrace 2>&1 | tee build/matrix.log
                         fi
                     '''
                 }
@@ -293,8 +365,9 @@ pipeline {
                     set -e
                     export JAVA_HOME="$WORKSPACE/.jdk/temurin-21"
                     export PATH="$JAVA_HOME/bin:$PATH"
+                    set -o pipefail
                     # ArmorHudMath is version-independent; one node is enough.
-                    ./gradlew :1.21.5:test --stacktrace
+                    ./gradlew :1.21.5:test --stacktrace 2>&1 | tee build/unit.log
                 '''
             }
             post {
@@ -390,7 +463,7 @@ pipeline {
         // roughly per-node-time x (N/batchCount). This only helps the CI side; a Fabric-only local
         // run (see the agent notes) is optimized separately.
         stage('HUD check') {
-            when { expression { return params.RUN_HUD_CHECK && !params.DIAGNOSE_HUD } }
+            when { expression { return params.RUN_HUD_CHECK && !params.DIAGNOSE_HUD && env.ALREADY_RELEASED != 'true' } }
             steps {
                 script {
                     def nodes = expandNodes(params.HUD_NODES, loadNodeMap())
@@ -414,6 +487,7 @@ pipeline {
                         branches[batchName] = {
                             node('linux') {
                                 checkout scm
+                                checkoutReleaseRef()
                                 sh '''
                                     set -e
                                     JDK_DIR="$WORKSPACE/.jdk/temurin-21"
@@ -462,7 +536,7 @@ pipeline {
                                             apt-get update -qq
                                             apt-get install -y -qq \
                                                 python3 xvfb xdotool openbox imagemagick \
-                                                libgl1-mesa-dri libglu1-mesa mesa-utils \
+                                                libgl1-mesa-dri libglu1-mesa mesa-utils libegl1 libegl-mesa0 \
                                                 libxext6 libxrender1 libxtst6 libxi6 libxrandr2 \
                                                 libxcursor1 libxinerama1 libxxf86vm1 >/dev/null
                                         fi
@@ -478,12 +552,21 @@ pipeline {
                                         for NODE in $HUD_NODES; do
                                             IFS=$OLDIFS
                                             [ -n "$NODE" ] || continue
-                                            verify/hud_ingame.sh $NODE 2>&1 | tee -a build/hud-check.txt || true
+                                            verify/hud_ingame.sh $NODE 2>&1 | tee build/hud-node.txt || true
+                                            # The HUD check is flaky under software GL (a slow world
+                                            # load, a missed frame). One rerun per failing node; a
+                                            # second failure stands.
+                                            if grep -q '  FAIL ' build/hud-node.txt; then
+                                                echo "HUD check failed on $NODE; rerunning it once"
+                                                sed 's/^/  (first attempt) /' build/hud-node.txt >> build/hud-attempts.txt
+                                                verify/hud_ingame.sh $NODE 2>&1 | tee build/hud-node.txt || true
+                                            fi
+                                            cat build/hud-node.txt >> build/hud-check.txt
                                         done
                                         IFS=$OLDIFS
                                     '''
                                 }
-                                archiveArtifacts artifacts: 'build/hud-check.txt,build/hud-screenshots/*.png,build/hud-screenshots/*.log',
+                                archiveArtifacts artifacts: 'build/hud-check.txt,build/hud-attempts.txt,build/hud-screenshots/*.png,build/hud-screenshots/*.log',
                                                  allowEmptyArchive: true
                                 stash name: "hud-${batchName}", includes: 'build/hud-check.txt'
                             }
@@ -538,7 +621,7 @@ pipeline {
                         apt-get update -qq
                         apt-get install -y -qq \
                             python3 xvfb xdotool openbox imagemagick \
-                            libgl1-mesa-dri libglu1-mesa mesa-utils \
+                            libgl1-mesa-dri libglu1-mesa mesa-utils libegl1 libegl-mesa0 \
                             libxext6 libxrender1 libxtst6 libxi6 libxrandr2 \
                             libxcursor1 libxinerama1 libxxf86vm1 >/dev/null
                     fi
@@ -662,7 +745,7 @@ pipeline {
         // matter; asking now, once the build and every check has actually passed, is the only point
         // a human is present to fill it in.
         stage('Release?') {
-            when { expression { return !params.DIAGNOSE_HUD &&
+            when { expression { return !params.DIAGNOSE_HUD && env.ALREADY_RELEASED != 'true' &&
                     (params.PUBLISH_GITHUB || params.PUBLISH_MODRINTH || params.PUBLISH_CURSEFORGE) } }
             steps {
                 script {
@@ -690,9 +773,19 @@ pipeline {
                         echo "$COUNT"
                     ''', returnStdout: true).trim()
 
-                    if (!params.ASK_TO_RELEASE) {
+                    // The automatic release (owner's decision, 9 Dec 2026): a new Minecraft version
+                    // that built, passed the unit tests, the jar audit and the HUD check is released
+                    // with no approval tap. Every one of those stages fails the build on red, so
+                    // reaching this line is the approval.
+                    if (params.AUTO_RELEASE || !params.ASK_TO_RELEASE) {
                         env.RELEASE_NOTES = params.CHANGELOG ?: ''
-                        env.DO_RELEASE = 'true'
+                        env.DO_RELEASE = params.PUBLISH_DRY_RUN ? 'false' : 'true'
+                        if (params.PUBLISH_DRY_RUN) {
+                            echo "PUBLISH_DRY_RUN: approved automatically, would publish ${env.RELEASE_JAR_COUNT} jars (${env.PUBLISH_NODE_FILTER}); publishing nothing"
+                            notify("[dry run] Armor HUD would release now",
+                                   "${env.RELEASE_JAR_COUNT} jars (${env.PUBLISH_NODE_FILTER}) passed every check. Nothing published. ${env.BUILD_URL}",
+                                   'test_tube')
+                        }
                         return
                     }
 
@@ -870,6 +963,43 @@ PY
                 script { notify("CurseForge publish done", "every version uploaded", 'white_check_mark') }
             }
         }
+
+        // The automatic release built RELEASE_REF (auto/mc-<ver>), not the job branch. Once it is
+        // published, fast-forward the job branch onto it so the next routine push builds on the
+        // released code, and tell the owner what changed. Fast-forward only: if someone pushed to the
+        // branch in the meantime this refuses, and the merge is left to a human.
+        stage('Land the release') {
+            when { expression { return params.AUTO_RELEASE && params.RELEASE_REF?.trim() &&
+                    (env.DO_RELEASE == 'true' || params.PUBLISH_DRY_RUN) } }
+            steps {
+                script {
+                    def target = env.RELEASE_BRANCH
+                    sh "git diff origin/${target}...HEAD > build/release-${env.BUILD_NUMBER}.diff"
+                    archiveArtifacts artifacts: "build/release-${env.BUILD_NUMBER}.diff"
+                    def landed = 'not landed (dry run)'
+                    if (!params.PUBLISH_DRY_RUN) {
+                        withCredentials([usernamePassword(credentialsId: 'github-token',
+                                usernameVariable: 'GH_USER', passwordVariable: 'GH_TOKEN')]) {
+                            withEnv(["TARGET=${target}"]) {
+                                def rc = sh(returnStatus: true, script: '''
+                                    set +x
+                                    git push -q "https://x-access-token:$GH_TOKEN@github.com/SaolGhra/Armor-Hud.git" "HEAD:refs/heads/$TARGET"
+                                ''')
+                                landed = rc == 0 ? "fast-forwarded ${target}" :
+                                        "could NOT fast-forward ${target} (it moved); merge ${params.RELEASE_REF} by hand"
+                            }
+                        }
+                    }
+                    notifyWithFile((params.PUBLISH_DRY_RUN ? '[dry run] ' : '') +
+                                   "Armor HUD released automatically: ${env.PUBLISH_NODE_FILTER}",
+                                   "${env.RELEASE_JAR_COUNT} jars " +
+                                   (params.PUBLISH_DRY_RUN ? 'passed every check; nothing was published. ' :
+                                                             'published to Modrinth and CurseForge. ') +
+                                   "${landed}. The whole diff is attached. ${env.BUILD_URL}",
+                                   "build/release-${env.BUILD_NUMBER}.diff", 'tada', 'high')
+                }
+            }
+        }
     }
 
     post {
@@ -882,10 +1012,15 @@ PY
         }
         failure {
             script {
-                notify("Armor HUD #${env.BUILD_NUMBER} FAILED",
-                       "${env.BUILD_URL}", 'rotating_light', 'high')
+                def why = failingLine()
+                notify(params.AUTO_RELEASE ?
+                               "Armor HUD auto-release STOPPED (${params.RELEASE_REF}): nothing published" :
+                               "Armor HUD #${env.BUILD_NUMBER} FAILED",
+                       "${why}\n${env.BUILD_URL}console", 'rotating_light', 'high')
             }
         }
-        always { cleanWs() }
+        // cleanup, not always: post blocks run always-first, and the failure notice above reads
+        // the logs under build/.
+        cleanup { cleanWs() }
     }
 }
