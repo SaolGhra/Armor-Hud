@@ -67,14 +67,19 @@ repositories {
 // hardcoded GAV wouldn't match, silently making the patch a no-op. Re-diagnose and adjust when that
 // happens rather than guessing forward — this whole block goes away once architectury-loom catches up.
 if (minecraft == "26.3" || minecraft == "26.4") {
-    val lwjglMrjarFix = configurations.detachedConfiguration(
-        dependencies.create("org.lwjgl:lwjgl:" + if (minecraft == "26.4") "3.4.3-mojang" else "3.4.3")
-    )
+    // 26.4 resolves BOTH: its own 3.4.3-mojang, and plain 3.4.3 where NeoForge's dependency graph
+    // upgrades it. Each needs its own detached configuration (in one, Gradle's conflict resolution
+    // keeps only one version). Missing the plain one only showed on a cold Gradle cache (CI), where
+    // 26.3 had never stripped it: NeoForge 26.4 runClient died on "Unsupported class file major
+    // version 71".
+    val lwjglMrjarFix = (if (minecraft == "26.4") listOf("3.4.3-mojang", "3.4.3") else listOf("3.4.3")).map {
+        configurations.detachedConfiguration(dependencies.create("org.lwjgl:lwjgl:$it")).apply { isTransitive = false }
+    }
 
     val patchLwjglMrjar = tasks.register("patchLwjglMrjar") {
         val jars = lwjglMrjarFix
         doLast {
-            for (jar in jars.files) {
+            for (jar in jars.flatMap { it.files }) {
                 val bytes = jar.readBytes()
                 if (bytes.isEmpty()) continue
                 ZipFile(jar).use { zin ->
