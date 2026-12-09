@@ -126,12 +126,15 @@ public class ArmorHudConfigScreen extends Screen {
                 : "armor_hud.config.interactive.enter");
     }
 
+    // 26.4 then dropped the mouse/delta arguments from extractRenderState (a Screen reads mouseX()/mouseY()).
     // 26.1 renamed Screen#render(GuiGraphics,int,int,float) -> #extractRenderState(GuiGraphicsExtractor,
     // int,int,float) as part of the HUD/Screen "extract render state, then submit" split (see
     // ArmorHudOverlay). Without this guard the override below simply stops being called at 26.1+ —
     // Screen no longer declares the old method at all — and the config screen renders blank.
     @Override
-    //? if >=26.1 {
+    //? if >=26.4 {
+    /*public void extractRenderState(GuiGraphicsExtractor graphics) {
+    *///?} elif >=26.1 {
     /*public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
     *///?} else {
     public void render(GuiGraphics graphics, int mouseX, int mouseY, float delta) {
@@ -143,7 +146,9 @@ public class ArmorHudConfigScreen extends Screen {
         // screen background from inside super.render, which paints over anything written before it:
         // the header text was still there but dimmed to ~40% brightness, legible enough in a
         // thumbnail to look intentional.
-        //? if >=26.1 {
+        //? if >=26.4 {
+        /*super.extractRenderState(graphics);
+        *///?} elif >=26.1 {
         /*super.extractRenderState(graphics, mouseX, mouseY, delta);
         *///?} else {
         super.render(graphics, mouseX, mouseY, delta);

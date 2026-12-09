@@ -20,7 +20,10 @@ public class ArmorHudFabric implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         ArmorHud.init(FabricLoader.getInstance().getConfigDir());
-        //? if >=26.1 {
+        //? if >=26.4 {
+        /*HudElementRegistry.addLast(net.minecraft.resources.Identifier.parse("armor_hud:overlay"),
+                graphics -> ArmorHud.render(graphics));
+        *///?} elif >=26.1 {
         /*HudElementRegistry.addLast(net.minecraft.resources.Identifier.parse("armor_hud:overlay"),
                 (graphics, tickCounter) -> ArmorHud.render(graphics));
         *///?} else {

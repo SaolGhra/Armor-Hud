@@ -16,7 +16,8 @@ import net.neoforged.neoforge.client.gui.IConfigScreenFactory;
 import net.neoforged.neoforge.common.NeoForge;
 
 //? if >=26.1 {
-/^import net.minecraft.resources.Identifier;
+/^import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.resources.Identifier;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.neoforge.client.event.RegisterGuiLayersEvent;
 import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
@@ -55,7 +56,13 @@ public class ArmorHudNeoForge {
         event.registerAbove(
                 VanillaGuiLayers.CROSSHAIR,
                 Identifier.fromNamespaceAndPath(ArmorHud.MOD_ID, "armor_hud_overlay"),
-                (graphics, deltaTracker) -> ArmorHud.render(graphics));
+                this::renderLayer);
+    }
+
+    // Varargs so the same method reference fits GuiLayer before 26.4 (graphics, deltaTracker) and from
+    // 26.4 on (graphics only), without a third level of nested version guards.
+    private void renderLayer(GuiGraphicsExtractor graphics, Object... ignored) {
+        ArmorHud.render(graphics);
     }
     ^///?} else {
     public ArmorHudNeoForge(ModContainer container) {

@@ -42,6 +42,8 @@ architectury.common(stonecutter.tree.branches.mapNotNull {
 
 repositories {
     mavenCentral()
+    // 26.4 ships LWJGL as 3.4.3-mojang, which only exists on Mojang's own library host.
+    maven("https://libraries.minecraft.net") { content { includeGroup("org.lwjgl") } }
 }
 
 // Minecraft 26.3 bumped its bundled org.lwjgl:lwjgl to 3.4.3, a multi-release jar carrying a
@@ -61,12 +63,12 @@ repositories {
 // before the transform tasks run. Safe: it only removes an opt-in fast path a Java 27 runtime would
 // select, and this project builds/verifies on JDK 21/25.
 //
-// Scoped to exactly 26.3 (not >=26.3): a future MC bump could pull in a different LWJGL version this
+// Scoped to exactly 26.3 and 26.4, each with its own LWJGL GAV (not >=26.3): a future MC bump could pull in a different LWJGL version this
 // hardcoded GAV wouldn't match, silently making the patch a no-op. Re-diagnose and adjust when that
 // happens rather than guessing forward — this whole block goes away once architectury-loom catches up.
-if (minecraft == "26.3") {
+if (minecraft == "26.3" || minecraft == "26.4") {
     val lwjglMrjarFix = configurations.detachedConfiguration(
-        dependencies.create("org.lwjgl:lwjgl:3.4.3")
+        dependencies.create("org.lwjgl:lwjgl:" + if (minecraft == "26.4") "3.4.3-mojang" else "3.4.3")
     )
 
     val patchLwjglMrjar = tasks.register("patchLwjglMrjar") {

@@ -21,7 +21,9 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 //?}
 import net.minecraft.world.item.ItemStack;
-//? if >=1.21.6 {
+//? if >=26.4 {
+/*import net.minecraft.client.gui.GuiPipeline;
+*///?} elif >=1.21.6 {
 /*import net.minecraft.client.renderer.RenderPipelines;
 *///?} elif >=1.21.2 {
 /*import net.minecraft.client.renderer.RenderType;
@@ -242,7 +244,9 @@ public class ArmorHudOverlay {
     private void blitTexture(GuiGraphics graphics, ResourceLocation texture,
                              int x, int y, int width, int height, int texWidth, int texHeight) {
     //?}
-        //? if >=1.21.6 {
+        //? if >=26.4 {
+        /*graphics.blit(GuiPipeline.TEXTURED, texture, x, y, 0.0F, 0.0F, width, height, texWidth, texHeight);
+        *///?} elif >=1.21.6 {
         /*graphics.blit(RenderPipelines.GUI_TEXTURED, texture, x, y, 0.0F, 0.0F, width, height, texWidth, texHeight);
         *///?} elif >=1.21.2 {
         /*graphics.blit(RenderType::guiTextured, texture, x, y, 0.0F, 0.0F, width, height, texWidth, texHeight);
