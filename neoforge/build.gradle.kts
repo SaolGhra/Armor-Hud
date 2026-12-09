@@ -163,7 +163,12 @@ val productionSourcesJar = tasks.named(if (unobfuscated) "sourcesJar" else "rema
 // it is more precise but the verification tooling was not updated to match it, and is out of reach
 // to update from here.
 val neoforgeParts = common.mod.dep("neoforge_loader").substringBefore("-").split(".")
-val neoforgeRange = "[" + neoforgeParts.take(2).joinToString(".") + ",)"
+// A prerelease pin with no non-zero component past major.minor (26.4.0.0-beta) sorts BELOW the plain
+// "26.4", so "[26.4,)" rejects the very loader we build against. "-alpha" sorts below every
+// prerelease and release of that line, which makes the lower bound inclusive of all of them.
+val neoforgePrerelease = common.mod.dep("neoforge_loader").contains("-") &&
+    neoforgeParts.drop(2).all { it == "0" }
+val neoforgeRange = "[" + neoforgeParts.take(2).joinToString(".") + (if (neoforgePrerelease) "-alpha" else "") + ",)"
 
 // NeoForge renamed the mod manifest META-INF/mods.toml -> META-INF/neoforge.mods.toml at 20.5. On
 // 20.2-20.4 the loader only reads the OLD name, so shipping neoforge.mods.toml there loads NO mod (the
