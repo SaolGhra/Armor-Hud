@@ -43,7 +43,7 @@ architectury {
 // patching the Gradle module cache once was enough for every later consumer; it was not -- a fresh
 // `./gradlew runClient` invocation is a different process/daemon and does not see mutations another
 // invocation made to a file it already resolved and cached metadata for.)
-if (minecraft == "26.3") {
+if (minecraft == "26.3" || minecraft == "26.4") {
     // Referencing common.tasks directly (rather than via project(path, configurationName), which
     // Gradle special-cases) does not itself force :26.3 to configure under configuration-on-demand
     // (enabled project-wide for build speed) -- without this, patchLwjglMrjar may not exist yet
