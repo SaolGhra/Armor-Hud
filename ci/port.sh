@@ -16,7 +16,10 @@
 #   * Its network is internal; the only way out is a proxy that allows Anthropic's API and the
 #     Gradle/Maven/Mojang hosts in ci/port-allow.txt, and refuses everything else.
 #   * The tool runs in dontAsk mode with ci/port-settings.json: edits only to the paths a port may
-#     touch, Bash only for ./gradlew and read-only git/javap/unzip, no web tools, no push.
+#     touch, no web tools, no git push/commit/remote, no curl/wget, no publish tasks. Bash is
+#     otherwise open: a port needs pipes, find and grep over the Minecraft jars, and a prefix
+#     allowlist denied exactly that (scan 112). The container, the proxy and the path guard after
+#     the run are the boundary, not the Bash rules.
 #   * A wall-clock timeout and a turn cap.
 set -euo pipefail
 
