@@ -269,10 +269,10 @@ pipeline {
     }
 
     environment {
-        // Shared with the main pipeline on purpose: the Minecraft/mappings/dependency downloads a
-        // scaffold build needs are mostly already there, so a scan costs minutes rather than an hour.
-        // Outside the workspace because cleanWs() runs after every build.
-        GRADLE_USER_HOME = "${JENKINS_HOME}/.gradle-armor-hud"
+        // This job's own persistent cache slot (bind-mounted from /srv/jenkins-cache/gradle into every
+        // cloud agent, see the main Jenkinsfile). Not shared with the main pipeline: both can run at
+        // once, and Loom's pid-based cache lock is meaningless across containers.
+        GRADLE_USER_HOME = '/var/jenkins_home/gradle-cache/armor-hud-scan'
         _JAVA_OPTIONS = '-Xmx3G -Xms512M'
         GH_REPO = 'SaolGhra/Armor-Hud'
     }
@@ -288,6 +288,10 @@ pipeline {
             steps {
                 sh '''
                     set -e
+                    # Loom marks its cache with a pid lock file; a build killed mid-run leaves one
+                    # behind and the next build would wait an hour on it. This cache slot is only ever
+                    # used by one container at a time (see GRADLE_USER_HOME), so any lock here is stale.
+                    rm -f "$GRADLE_USER_HOME"/caches/fabric-loom/.*.lock
                     # Gradle needs Java <= 21; provision Temurin 21 locally if the agent lacks it.
                     JDK_DIR="$WORKSPACE/.jdk/temurin-21"
                     if [ ! -x "$JDK_DIR"/bin/javac ]; then
@@ -634,8 +638,7 @@ pipeline {
 //     `claude-oauth-token` everything still runs; a version that needs porting stops with
 //     "claude-oauth-token missing". No Modrinth or CurseForge token is ever bound in this job.
 //
-//  7. Concurrency: `disableConcurrentBuilds()` is set here, and this job shares GRADLE_USER_HOME
-//     with the main one. That sharing is intentional (the dependency cache is the expensive part)
-//     and safe — Gradle locks the cache — but a scan running at the same time as a full matrix build
-//     will simply wait on it.
+//  7. Concurrency: `disableConcurrentBuilds()` is set here, and this job has its own persistent
+//     GRADLE_USER_HOME slot, separate from the main pipeline's, so the two never share a Loom cache
+//     lock across containers. Stale Loom locks are cleared at the start of every build.
 // ---------------------------------------------------------------------------------------------

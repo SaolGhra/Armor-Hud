@@ -259,10 +259,13 @@ pipeline {
     }
 
     environment {
-        // Deliberately OUTSIDE the workspace: cleanWs() runs after every build, so a cache under
-        // ${WORKSPACE} is destroyed each time and every run re-downloads Minecraft, the mappings and
-        // every dependency — which also makes the build hostage to third-party maven uptime.
-        GRADLE_USER_HOME = "${JENKINS_HOME}/.gradle-armor-hud"
+        // A persistent cache slot: /var/jenkins_home/gradle-cache is bind-mounted from the host
+        // (/srv/jenkins-cache/gradle) into every cloud agent. Without it each throwaway agent started
+        // cold and spent ~30 min re-downloading Minecraft and the mappings for every node. Each agent
+        // role has its own slot (this one, one per HUD batch, one for the version scan), so a slot is
+        // never used by two containers at once: Loom's cache lock holds a pid, which means nothing
+        // across containers. disableConcurrentBuilds() keeps it at one build per job.
+        GRADLE_USER_HOME = '/var/jenkins_home/gradle-cache/armor-hud'
         _JAVA_OPTIONS = '-Xmx3G -Xms512M'
         // The branch this job builds and releases from; the automatic release lands onto it.
         RELEASE_BRANCH = 'compatability-upgrade'
@@ -294,6 +297,10 @@ pipeline {
                 }
                 sh '''
                     set -e
+                    # Loom marks its cache with a pid lock file; a build killed mid-run leaves one
+                    # behind and the next build would wait an hour on it. This cache slot is only ever
+                    # used by one container at a time (see GRADLE_USER_HOME), so any lock here is stale.
+                    rm -f "$GRADLE_USER_HOME"/caches/fabric-loom/.*.lock
                     # Gradle 8.14 needs Java <= 21; provision Temurin 21 locally if the agent lacks it.
                     JDK_DIR="$WORKSPACE/.jdk/temurin-21"
                     if [ ! -x "$JDK_DIR"/bin/javac ]; then
@@ -485,11 +492,13 @@ pipeline {
                         def batchName = "batch-${i}"
                         def hudNodesForBatch = batchNodes.join(';')
                         branches[batchName] = {
-                            node('linux') {
+                            // Its own cache slot: the batches run side by side on separate agents.
+                            node('linux') { withEnv(["GRADLE_USER_HOME=/var/jenkins_home/gradle-cache/armor-hud-hud-${i}"]) {
                                 checkout scm
                                 checkoutReleaseRef()
                                 sh '''
                                     set -e
+                                    rm -f "$GRADLE_USER_HOME"/caches/fabric-loom/.*.lock   # stale; see GRADLE_USER_HOME
                                     JDK_DIR="$WORKSPACE/.jdk/temurin-21"
                                     if [ ! -x "$JDK_DIR"/bin/javac ]; then
                                         mkdir -p "$JDK_DIR"
@@ -569,7 +578,7 @@ pipeline {
                                 archiveArtifacts artifacts: 'build/hud-check.txt,build/hud-attempts.txt,build/hud-screenshots/*.png,build/hud-screenshots/*.log',
                                                  allowEmptyArchive: true
                                 stash name: "hud-${batchName}", includes: 'build/hud-check.txt'
-                            }
+                            } }   // withEnv, node
                         }
                     }
 
