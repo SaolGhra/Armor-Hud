@@ -8,6 +8,8 @@
 # Needs: docker (the host's socket), CLAUDE_CODE_OAUTH_TOKEN (the owner's `claude setup-token`).
 # Writes into $PORT_OUT (default build/port): port.patch, transcript.jsonl, result.txt.
 # Exit: 0 port done, 3 needs a human decision, 4 timed out, 5 anything else.
+# PORT_WARM_ONLY=1 stops after the dependency warm-up (no token needed): it proves the sandbox can
+# download through the proxy and fills the Gradle cache volume, without spending a porting run.
 #
 # The sandbox, layer by layer:
 #   * The container gets a clone of the repo (no remote, no credentials), a Gradle cache volume and
@@ -34,7 +36,8 @@ PROMPT_FILE="${PORT_PROMPT_FILE:-$CI_DIR/port-prompt.md}"
 GRADLE_VOLUME="${PORT_GRADLE_VOLUME:-armor-hud-porter-gradle}"
 TAG="porter-$(echo "${BUILD_TAG:-local}-$$" | tr -c 'a-zA-Z0-9\n-' '-' | tr 'A-Z' 'a-z')"
 
-: "${CLAUDE_CODE_OAUTH_TOKEN:?claude-oauth-token missing}"
+WARM_ONLY="${PORT_WARM_ONLY:-}"
+[ -n "$WARM_ONLY" ] || : "${CLAUDE_CODE_OAUTH_TOKEN:?claude-oauth-token missing}"
 [ -s "$CI_DIR/port-allow.txt" ] || { echo "!! $CI_DIR/port-allow.txt is empty: the sandbox would have no network"; exit 5; }
 rm -f "$OUT/port.patch" "$OUT/transcript.jsonl" "$OUT/result.txt"
 
@@ -49,7 +52,9 @@ trap cleanup EXIT
 # The porting tool: its native build, one binary, copied in rather than installed inside
 # (the container cannot reach the installer host).
 CLAUDE_BIN="${PORT_CLAUDE_BIN:-$(command -v claude || true)}"
-if [ -z "$CLAUDE_BIN" ]; then
+if [ -n "$WARM_ONLY" ]; then
+    CLAUDE_BIN=/bin/true
+elif [ -z "$CLAUDE_BIN" ]; then
     HOME="$WORK/install" bash -c 'curl -fsSL https://claude.ai/install.sh | bash' >/dev/null
     CLAUDE_BIN="$WORK/install/.local/bin/claude"
 fi
@@ -83,7 +88,7 @@ fi
 docker network create --internal "$TAG-net" >/dev/null
 docker run -d --name "$TAG-proxy" "$PROXY_IMAGE" sh -c '
     while [ ! -s /etc/port-allow.txt ]; do sleep 1; done &&
-    printf "Port 8888\nListen 0.0.0.0\nTimeout 600\nMaxClients 50\nFilter \"/etc/port-allow.txt\"\nFilterExtended On\nFilterDefaultDeny Yes\nFilterURLs Off\nLogLevel Notice\n" > /etc/tp.conf &&
+    printf "Port 8888\nListen 0.0.0.0\nTimeout 600\nMaxClients 256\nFilter \"/etc/port-allow.txt\"\nFilterExtended On\nFilterDefaultDeny Yes\nFilterURLs Off\nLogLevel Notice\n" > /etc/tp.conf &&
     exec tinyproxy -d -c /etc/tp.conf' >/dev/null
 docker cp "$CI_DIR/port-allow.txt" "$TAG-proxy:/etc/port-allow.txt"
 docker network connect --alias porter-proxy "$TAG-net" "$TAG-proxy"
@@ -95,7 +100,7 @@ docker create --name "$TAG" --network "$TAG-net" \
     -e HOME=/home/porter -e GRADLE_USER_HOME=/gradle \
     -e HTTPS_PROXY="$PROXY" -e HTTP_PROXY="$PROXY" -e https_proxy="$PROXY" -e http_proxy="$PROXY" \
     -e NO_PROXY=localhost,127.0.0.1 \
-    -e JAVA_TOOL_OPTIONS="-Dhttps.proxyHost=porter-proxy -Dhttps.proxyPort=8888 -Dhttp.proxyHost=porter-proxy -Dhttp.proxyPort=8888 -Dhttp.nonProxyHosts=localhost|127.0.0.1" \
+    -e JAVA_TOOL_OPTIONS="-Dhttps.proxyHost=porter-proxy -Dhttps.proxyPort=8888 -Dhttp.proxyHost=porter-proxy -Dhttp.proxyPort=8888 -Dhttp.nonProxyHosts=localhost|127.0.0.1 -Dorg.gradle.internal.http.socketTimeout=180000 -Dorg.gradle.internal.http.connectionTimeout=180000 -Dorg.gradle.internal.repository.max.tentatives=6" \
     -e DISABLE_AUTOUPDATER=1 -e CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
     -w /work/repo "$IMAGE" sleep infinity >/dev/null
 docker cp "$BOX" "$TAG:/"
@@ -105,10 +110,40 @@ docker exec "$TAG" bash -c '
     set -e
     id porter >/dev/null 2>&1 || useradd -m -u 1500 -d /home/porter porter
     chown -R porter /work /gradle
+    # Loom marks its cache with a pid lock file. A run killed mid-build (a timeout, an aborted job)
+    # leaves one behind, and the pid means nothing across containers, so the next run would wait an
+    # hour on it and fail. One scan runs at a time, so any lock found here is stale.
+    rm -f /gradle/caches/fabric-loom/.*.lock
     for _ in $(seq 1 150); do
         (exec 3<>/dev/tcp/porter-proxy/8888) 2>/dev/null && exit 0; sleep 2
     done
     echo "!! proxy never came up"; exit 1'
+
+# Warm-up, outside the porting step's time budget: build the new nodes once so every dependency is
+# downloaded through the proxy into the cache volume. The build is expected to stop at the compile
+# error the port is for; only a download failure is retried. Scan 113 handed the porting step a cold
+# cache, Gradle timed out reading Maven Central mid-download, and the step gave up blaming the network.
+echo "warm-up: resolving dependencies for $NODES through the proxy"
+WARM=bad
+for attempt in 1 2 3; do
+    docker exec -u porter -e NODES="$NODES" "$TAG" bash -c 'cd /work/repo &&
+        ./gradlew chiseledBuild -Pbuild.nodes="$NODES" -x runGameTest -x runClientGameTest' \
+        > "$OUT/warmup.log" 2>&1 && { WARM=ok; break; }
+    if grep -qE 'Could not (resolve|GET|HEAD|download|get resource)|Read timed out|Connection (reset|refused)|Plugin \[id: .* was not found' "$OUT/warmup.log"; then
+        echo "warm-up attempt $attempt: download failure, retrying"; continue
+    fi
+    # A failed build still counts as warm once it reached compiling: configuration (where Loom sets
+    # up every node's Minecraft) is done and the remaining error is the one the port is for.
+    grep -qE '> Task :[^ ]*compileJava' "$OUT/warmup.log" && WARM=ok
+    break
+done
+tail -3 "$OUT/warmup.log"
+if [ "$WARM" != ok ]; then
+    grep -m3 -E 'Could not|timed out' "$OUT/warmup.log" || sed -n '/What went wrong/,/^\* Try/p' "$OUT/warmup.log" | head -8
+    echo "!! warm-up failed before compiling: the sandbox build cannot be set up"; exit 5
+fi
+echo "warm-up: dependencies in place"
+[ -z "$WARM_ONLY" ] || exit 0
 
 # The run. stream-json is the full transcript; it goes to the job as an artifact.
 set +e
