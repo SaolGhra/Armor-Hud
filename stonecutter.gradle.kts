@@ -7,7 +7,7 @@ plugins {
     id("dev.architectury.loom") version "1.17.495" apply false
     id("dev.architectury.loom-remap") version "1.17.495" apply false
     id("dev.architectury.loom-no-remap") version "1.17.495" apply false
-    id("architectury-plugin") version "3.5.169" apply false
+    id("architectury-plugin") version "3.5.170" apply false
     id("com.gradleup.shadow") version "9.6.1" apply false
     id("me.modmuss50.mod-publish-plugin") version "0.8.4" apply false
 }

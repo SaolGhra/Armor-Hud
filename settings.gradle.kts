@@ -35,6 +35,7 @@ stonecutter {
             // stonecutter.gradle.kts / build.gradle.kts). Forge is NOT extended here: it stays
             // 1.20.1-only, permanently.
             "26.1", "26.1.1", "26.1.2", "26.2", "26.3", "26.4",
+            "26.4.1",
         )
         branch("fabric") // inherits all root versions
         // NeoForge everywhere it exists (starts at 1.20.2). Where a released MC only has a NeoForge
@@ -50,6 +51,7 @@ stonecutter {
                 "1.21.5", "1.21.6", "1.21.7", "1.21.8",
                 "1.21.9", "1.21.10", "1.21.11",
                 "26.1", "26.1.1", "26.1.2", "26.2", "26.3", "26.4",
+                "26.4.1",
             )
         }
         branch("forge") { versions("1.20.1") }               // Forge is 1.20.1-only
