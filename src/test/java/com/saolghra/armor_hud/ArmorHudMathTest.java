@@ -64,4 +64,16 @@ class ArmorHudMathTest {
         assertEquals(200 - 22, ArmorHudMath.slotY(true, 200, 22, 0, 24));       // first box above origin
         assertEquals(200 - 22 - 24, ArmorHudMath.slotY(true, 200, 22, 1, 24));  // next box a stride higher
     }
+
+    @Test
+    void clampToScreen_keepsTheHelmetOnNarrowScreens() {
+        // 1600x900 at GUI scale 4 is 400 wide: default -224 from centre starts at -24.
+        assertEquals(0, ArmorHudMath.clampToScreen(200 - 224, 94, 400));
+        // Wide screen: untouched.
+        assertEquals(256, ArmorHudMath.clampToScreen(480 - 224, 94, 960));
+        // Past the right edge: pulled back so the last slot ends at the edge.
+        assertEquals(306, ArmorHudMath.clampToScreen(380, 94, 400));
+        // Screen narrower than the HUD: start stays at 0.
+        assertEquals(0, ArmorHudMath.clampToScreen(10, 94, 50));
+    }
 }

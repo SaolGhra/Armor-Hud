@@ -125,6 +125,14 @@ public class ArmorHudOverlay {
         int xOffset = screenWidth / 2 + config.getXOffset();
         int yOffset = screenHeight + config.getYOffset();
 
+        // Keep the whole HUD on screen: on a narrow GUI-scaled window the default offset pushed the
+        // helmet (leftmost slot) past the left edge. Vertical hangs upward from yOffset.
+        int hudWidth = vertical ? boxSize : (armorItems.length - 1) * slotStride + boxSize;
+        int hudHeight = vertical ? (armorItems.length - 1) * slotStride + boxSize : boxSize;
+        xOffset = ArmorHudMath.clampToScreen(xOffset, hudWidth, screenWidth);
+        int hudTop = ArmorHudMath.clampToScreen(vertical ? yOffset - hudHeight : yOffset, hudHeight, screenHeight);
+        yOffset = vertical ? hudTop + hudHeight : hudTop;
+
         // Pass 1: slot backgrounds + armor icons (boots -> helmet).
         for (int slot = 0; slot < armorItems.length; slot++) {
             ItemStack armorItem = armorItems[slot];

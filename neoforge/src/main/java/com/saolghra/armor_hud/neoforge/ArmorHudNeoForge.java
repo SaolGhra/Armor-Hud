@@ -11,7 +11,7 @@ import com.saolghra.armor_hud.ArmorHud;
 import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.loading.FMLPaths;
-//? if <26.4.1
+//? if <26.4
 import net.neoforged.neoforge.client.event.RenderGuiEvent;
 import net.neoforged.neoforge.client.gui.IConfigScreenFactory;
 import net.neoforged.neoforge.common.NeoForge;
@@ -20,7 +20,7 @@ import net.neoforged.neoforge.common.NeoForge;
 /^import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.resources.Identifier;
 import net.neoforged.bus.api.IEventBus;
-//? if >=26.4.1 {
+//? if >=26.4 {
 import net.neoforged.neoforge.client.event.RegisterHudLayersEvent;
 import net.neoforged.neoforge.client.gui.VanillaHudLayers;
 //?} else {
@@ -58,7 +58,7 @@ public class ArmorHudNeoForge {
     // to NeoForge's newer GUI-layers system instead -- explicit ordering against a named vanilla
     // layer rather than "fire after/before everything" -- proven correct on 26.2 by the sibling
     // SulfurPlus mod's identical registerAbove(VanillaGuiLayers.CROSSHAIR, ...) pattern.
-    //? if >=26.4.1 {
+    //? if >=26.4 {
     private void registerGuiLayers(RegisterHudLayersEvent event) {
         event.registerAbove(
                 VanillaHudLayers.CROSSHAIR,

@@ -26,6 +26,16 @@ public final class ArmorHudMath {
     }
 
     /**
+     * Pulls a span starting at {@code start} and {@code extent} pixels long back inside
+     * {@code [0, screen]}. The default X offset puts the leftmost slot (the helmet) 224 px left of
+     * centre, so on a GUI-scaled width under 448 (1280x720 or 1600x900 at auto scale) it was drawn
+     * off-screen. A screen smaller than the span keeps the start at 0.
+     */
+    public static int clampToScreen(int start, int extent, int screen) {
+        return Math.max(0, Math.min(start, screen - extent));
+    }
+
+    /**
      * X pixel of armor slot {@code slot} (0 = first drawn). Horizontal lays slots right-to-left from
      * {@code xOffset}; vertical stacks them at a single column. Pure layout maths shared by the HUD
      * overlay and the config-screen preview so the two can never drift.
